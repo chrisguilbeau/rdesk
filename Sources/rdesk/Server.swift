@@ -186,8 +186,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         q.async { self.setUpMicrophone() }
 
         print("rdesk server listening on port \(port)")
-        print("connect with:")
-        for ip in localIPs() { print("  rdesk client \(ip) \(password)" + (port == 5999 ? "" : " \(port)")) }
+        // Only a person at a terminal gets the password; a log file must not hold it.
+        let shown = isatty(1) != 0 ? password : "<password>"
+        print("connect with" + (isatty(1) != 0 ? ":" : " (the password is in the rdesk menu):"))
+        for ip in localIPs() { print("  rdesk client \(ip) \(shown)" + (port == 5999 ? "" : " \(port)")) }
     }
 
     /// Removes what would otherwise outlive the process (the virtual microphone device).
