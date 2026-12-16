@@ -1,47 +1,26 @@
 # rdesk
 
-Fast Mac-to-Mac remote desktop. macOS 14+, Apple silicon and Intel.
+Remote desktop for Macs. Run the server on the Mac you want to control and the viewer on the one in front of you. It needs macOS 14 or later and works on Intel and Apple silicon.
 
-[Download](https://github.com/chrisguilbeau/rdesk/releases/latest)
+[Download the latest release](https://github.com/chrisguilbeau/rdesk/releases/latest)
 
-## What it does
+The remote desktop resizes to match your screen. In full screen, shortcuts like Cmd-Tab go to the remote Mac. Copied text is shared both ways. You can also listen to the remote Mac and use your own microphone on it (the microphone needs macOS 14.2). The viewer lists any servers it finds on your local network or your Tailscale network.
 
-- Full-screen remote control, with system shortcuts sent to the remote Mac
-- The remote desktop takes your screen's resolution, Retina included
-- Sound from the remote Mac, and your microphone to it (macOS 14.2+)
-- Shared text clipboard
-- Finds Macs on your local network and on Tailscale
-- Encrypted, with a password
+## How it works
 
-## What it uses
+It's written in Swift. ScreenCaptureKit captures the screen, VideoToolbox encodes it as HEVC, and everything goes over one TLS connection. Sound uses Core Audio taps, so there's no audio driver to install. Resizing the desktop uses CGVirtualDisplay, a private Apple API that a macOS update could break.
 
-Swift and Apple frameworks only:
-
-- ScreenCaptureKit to capture the screen
-- VideoToolbox for HEVC video
-- Network.framework for one TCP connection with TLS, and Bonjour
-- Core Audio taps for sound, with no driver to install
-- CGVirtualDisplay (a private macOS API) for the matching resolution
-
-## Why it's fast
-
-- The screen is split into 8 strips, encoded in parallel, and only strips that changed are sent. On an M1 at 5120x2880, a change in one strip encodes in about 8 ms instead of 36 ms for the whole frame.
-- Old frames are dropped, never queued, so a slow network doesn't build up lag.
-- The cursor is drawn by the viewer, so it moves without delay.
+Most of the speed comes from cutting the screen into 8 strips and only encoding the ones that changed. On an M1 at 5120x2880, one strip takes about 8 ms and the whole screen takes about 36 ms. If the network falls behind, the server skips to the newest frame. The viewer draws the mouse pointer itself, so the pointer doesn't lag.
 
 ## Setup
 
-1. Put **rdesk Server** on the Mac to control and **rdesk Viewer** on yours.
-2. The apps aren't notarized, so macOS blocks the first launch. Allow them in System Settings > Privacy & Security > Open Anyway.
-3. On the server, allow Screen Recording and Accessibility, then reopen it.
-4. In the viewer, pick the Mac and enter the password from the server's menu.
+1. Put rdesk Server on the Mac you want to control and rdesk Viewer on the other one.
+2. macOS will block both apps the first time because they aren't notarized. Go to System Settings > Privacy & Security and click Open Anyway.
+3. On the server, allow Screen Recording and Accessibility, then quit and reopen it.
+4. In the viewer, pick the Mac and type the password shown in the server's menu bar menu.
 
-The server uses TCP port 5999. Don't expose it directly to the internet.
+The server listens on TCP port 5999. Use it on a network you trust or over Tailscale, and don't open the port to the internet.
 
-## Build
+To build it yourself, run `./make-app.sh`. The apps end up in `build/`.
 
-`./make-app.sh` puts both apps in `build/`.
-
-## License
-
-MIT
+MIT license.
