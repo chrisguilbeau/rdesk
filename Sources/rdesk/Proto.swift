@@ -1,0 +1,271 @@
+import AppKit
+import CoreMedia
+import CryptoKit
+import Network
+
+// Wire format: one TCP connection (TLS, keyed by the shared password).
+// Every message is [type: u8][length: u32 big-endian][payload].
+enum Msg: UInt8 {
+    case format = 1   // server -> client: one strip's place on screen and its HEVC parameter sets
+    case video = 2    // server -> client: capture and encoded times (Float64, server clock), strip, flags, HEVC data
+    case audio = 3    // server -> client: 48 kHz stereo Int16 interleaved PCM
+    case clip = 4     // both ways: clipboard text, UTF-8
+    case input = 5    // client -> server: JSON InputEvent
+    case keyReq = 6   // client -> server: please send a keyframe
+    case mic = 7      // client -> server: microphone, 48 kHz mono Int16 PCM
+    case cursor = 9   // server -> client: cursor shape: hot spot x, y and size w, h (Float32, points), then PNG
+    case ping = 10    // client -> server: client time (Float64)
+    case pong = 11    // server -> client: that client time, then the server's time (Float64)
+    case size = 8     // client -> server, first message: JSON ScreenSize the desktop should take
+}
+
+struct InputEvent: Codable {
+    var t: String            // move, drag, down, up, scroll, key
+    var x = 0.0, y = 0.0     // 0...1 across the remote display, origin top-left
+    var b = 0                // button: 0 left, 1 right, 2 other
+    var clicks = 0
+    var dx = 0.0, dy = 0.0   // scroll, in pixels
+    var code = 0             // virtual key code
+    var down = false
+    var flags: UInt64 = 0    // modifier flags
+}
+
+/// Bonjour service the server advertises and the viewer looks for.
+let bonjourType = "_rdesk._tcp"
+
+/// The client's screen. width 0 means "share your display as it is".
+struct ScreenSize: Codable, Equatable {
+    var width = 0, height = 0   // points
+    var hiDPI = false           // 2 pixels per point
+    var maxWidth = 0            // widest video wanted, in pixels; 0 = the server's default
+    var sound = true            // send the server's sound to the client; false = it keeps playing there
+}
+
+/// TLS with a pre-shared key derived from the password: encrypts the session
+/// and rejects anyone who does not know the password.
+func netParams(password: String) -> NWParameters {
+    let tls = NWProtocolTLS.Options()
+    let key = Data(SHA256.hash(data: Data(("rdesk:" + password).utf8)))
+    let keyData = key.withUnsafeBytes { DispatchData(bytes: $0) }
+    let identity = Data("rdesk".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
+    let sec = tls.securityProtocolOptions
+    sec_protocol_options_add_pre_shared_key(sec, keyData as __DispatchData, identity as __DispatchData)
+    sec_protocol_options_append_tls_ciphersuite(
+        sec, tls_ciphersuite_t(rawValue: UInt16(TLS_PSK_WITH_AES_128_GCM_SHA256))!)
+    let tcp = NWProtocolTCP.Options()
+    tcp.noDelay = true
+    tcp.enableKeepalive = true
+    tcp.keepaliveIdle = 10
+    let params = NWParameters(tls: tls, tcp: tcp)
+    params.serviceClass = .interactiveVideo
+    return params
+}
+
+/// A framed message connection.
+final class Conn {
+    let c: NWConnection
+    var onReady: (() -> Void)?
+    var onMessage: ((Msg, Data) -> Void)?
+    var onClose: ((String) -> Void)?
+    private let lock = NSLock()
+    private var pending = 0
+    private var closed = false
+
+    init(_ c: NWConnection) { self.c = c }
+
+    /// Bytes handed to the network but not yet sent.
+    var backlog: Int { lock.lock(); defer { lock.unlock() }; return pending }
+
+    func start(queue: DispatchQueue) {
+        c.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.onReady?()
+                self?.read()
+            case .waiting(let e):
+                if case .tls = e { self?.close("wrong password") } else { print("waiting: \(e)") }
+            case .failed(let e): self?.close("\(e)")
+            case .cancelled: self?.close("closed")
+            default: break
+            }
+        }
+        c.start(queue: queue)
+    }
+
+    func send(_ type: Msg, _ payload: Data) {
+        var d = Data(capacity: payload.count + 5)
+        d.append(type.rawValue)
+        withUnsafeBytes(of: UInt32(payload.count).bigEndian) { d.append(contentsOf: $0) }
+        d.append(payload)
+        let n = d.count
+        lock.lock(); pending += n; lock.unlock()
+        c.send(content: d, completion: .contentProcessed { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock(); self.pending -= n; self.lock.unlock()
+        })
+    }
+
+    private func read() {
+        c.receive(minimumIncompleteLength: 5, maximumLength: 5) { [weak self] d, _, _, err in
+            guard let self else { return }
+            guard let h = d.map({ [UInt8]($0) }), h.count == 5 else {
+                return self.close(err.map { "\($0)" } ?? "closed by peer")
+            }
+            let len = Int(h[1]) << 24 | Int(h[2]) << 16 | Int(h[3]) << 8 | Int(h[4])
+            guard let type = Msg(rawValue: h[0]), len <= 64 << 20 else { return self.close("bad message") }
+            if len == 0 {
+                self.onMessage?(type, Data())
+                return self.read()
+            }
+            self.c.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] d, _, _, err in
+                guard let self else { return }
+                guard let d, d.count == len else {
+                    return self.close(err.map { "\($0)" } ?? "closed by peer")
+                }
+                self.onMessage?(type, d)
+                self.read()
+            }
+        }
+    }
+
+    func close(_ reason: String = "closed") {
+        lock.lock()
+        let was = closed
+        closed = true
+        lock.unlock()
+        if was { return }
+        c.cancel()
+        let h = onClose
+        onReady = nil; onMessage = nil; onClose = nil
+        h?(reason)
+    }
+}
+
+/// Watches the local clipboard for text changes and applies remote ones.
+final class ClipboardSync {
+    private let pb = NSPasteboard.general
+    private var last: Int
+    private let timer = DispatchSource.makeTimerSource(queue: .main)
+
+    init(onLocalChange: @escaping (String) -> Void) {
+        last = pb.changeCount
+        timer.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        timer.setEventHandler { [unowned self] in
+            guard pb.changeCount != last else { return }
+            last = pb.changeCount
+            if let s = pb.string(forType: .string), !s.isEmpty { onLocalChange(s) }
+        }
+        timer.resume()
+    }
+
+    func apply(_ text: String) {
+        DispatchQueue.main.async { [self] in
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            last = pb.changeCount
+        }
+    }
+}
+
+func localIPs() -> [String] {
+    var out: [String] = []
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return [] }
+    defer { freeifaddrs(list) }
+    var p = list
+    while let a = p {
+        p = a.pointee.ifa_next
+        guard let sa = a.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+              a.pointee.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+        var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+            let ip = String(cString: host)
+            if !ip.hasPrefix("169.254.") { out.append(ip) }
+        }
+    }
+    return out
+}
+
+/// Server passwords the viewer remembers, kept in the login keychain.
+enum Keychain {
+    private static func query(_ account: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "rdesk", kSecAttrAccount: account]
+    }
+
+    static func save(_ password: String, for account: String) {
+        SecItemDelete(query(account) as CFDictionary)
+        var q = query(account)
+        q[kSecValueData] = Data(password.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func load(_ account: String) -> String? {
+        var q = query(account)
+        q[kSecReturnData] = true
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(decoding: d, as: UTF8.self)
+    }
+}
+
+/// Bytes before the HEVC data in a video message: two Float64 timestamps, the strip index
+/// (u8) and flags (u8; 1 = last strip of this frame, show it now). The data may be empty.
+let videoHeaderSize = 18
+/// Bytes before the parameter sets in a format message.
+let formatHeaderSize = 10
+
+extension Data {
+    func float64(at offset: Int) -> Double {
+        withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: Float64.self) }
+    }
+
+    mutating func append(float64 v: Double) {
+        Swift.withUnsafeBytes(of: v) { append(contentsOf: $0) }
+    }
+}
+
+/// Builds a video format from parameter sets (u8 count, then u16 length + bytes per set).
+func hevcFormat(from data: Data) -> CMVideoFormatDescription? {
+    let b = [UInt8](data)
+    guard let count = b.first.map(Int.init), count > 0 else { return nil }
+    var sets: [UnsafeMutableBufferPointer<UInt8>] = []
+    defer { sets.forEach { $0.deallocate() } }
+    var i = 1
+    for _ in 0..<count {
+        guard i + 2 <= b.count else { return nil }
+        let n = Int(b[i]) << 8 | Int(b[i + 1])
+        i += 2
+        guard i + n <= b.count else { return nil }
+        let p = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: n)
+        _ = p.initialize(from: b[i..<i + n])
+        sets.append(p)
+        i += n
+    }
+    var fd: CMVideoFormatDescription?
+    CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: nil, parameterSetCount: count,
+        parameterSetPointers: sets.map { UnsafePointer($0.baseAddress!) }, parameterSetSizes: sets.map(\.count),
+        nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &fd)
+    return fd
+}
+
+/// Wraps one frame's HEVC bytes (a video message without its header) for decoding.
+func hevcSample(_ data: Data, format: CMVideoFormatDescription) -> CMSampleBuffer? {
+    let n = data.count
+    var block: CMBlockBuffer?
+    CMBlockBufferCreateWithMemoryBlock(
+        allocator: nil, memoryBlock: nil, blockLength: n, blockAllocator: nil, customBlockSource: nil,
+        offsetToData: 0, dataLength: n, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+    guard let block else { return nil }
+    data.withUnsafeBytes {
+        _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: n)
+    }
+    var sb: CMSampleBuffer?
+    var size = n
+    var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
+    CMSampleBufferCreateReady(
+        allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1,
+        sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size,
+        sampleBufferOut: &sb)
+    return sb
+}
