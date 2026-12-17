@@ -235,7 +235,7 @@ func hevcFormat(from data: Data) -> CMVideoFormatDescription? {
         guard i + 2 <= b.count else { return nil }
         let n = Int(b[i]) << 8 | Int(b[i + 1])
         i += 2
-        guard i + n <= b.count else { return nil }
+        guard n > 0, i + n <= b.count else { return nil }
         let p = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: n)
         _ = p.initialize(from: b[i..<i + n])
         sets.append(p)

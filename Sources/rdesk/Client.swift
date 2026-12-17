@@ -364,7 +364,7 @@ final class Client: NSObject, NSWindowDelegate {
             let f = (0..<4).map { i in
                 CGFloat(data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4 * i, as: Float32.self) })
             }
-            guard f[2] >= 1, f[3] >= 1 else { return }
+            guard f.allSatisfy(\.isFinite), (1...256).contains(f[2]), (1...256).contains(f[3]) else { return }
             image.size = NSSize(width: f[2], height: f[3])   // points, same size as on the remote Mac
             view.cursor = NSCursor(image: image, hotSpot: NSPoint(x: f[0], y: f[1]))
         default: break
@@ -377,6 +377,7 @@ final class Client: NSObject, NSWindowDelegate {
         func u16(_ i: Int) -> Int { Int(b[i]) << 8 | Int(b[i + 1]) }
         let strip = Int(b[0])
         let size = NSSize(width: u16(2), height: u16(4))
+        guard size.width > 0, size.height > 0 else { return }
         formats[strip] = fd
         if let old = decoders[strip] { VTDecompressionSessionInvalidate(old) }
         var session: VTDecompressionSession?

@@ -243,7 +243,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 print("link: \(wireless ? "Wi-Fi" : "cable"), up to \(self.bitrate / 1_000_000) Mbps")
                 self.maxWidth = size.maxWidth > 0 ? Double(size.maxWidth) : self.defaultMaxWidth
                 DispatchQueue.main.async {
-                    guard size.width > 0, size.height > 0 else {
+                    // No display is this big; converting a wild number below would crash.
+                    let sane = 1...16384
+                    guard sane.contains(size.width), sane.contains(size.height) else {
                         self.virtualScreen.stop()
                         return self.q.async { self.target = nil; self.startCapture() }
                     }
@@ -456,10 +458,12 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             ev = CGEvent(mouseEventSource: eventSource, mouseType: types[e.t]![i], mouseCursorPosition: p, mouseButton: buttons[i])
             ev?.setIntegerValueField(.mouseEventClickState, value: Int64(max(1, e.clicks)))
         case "scroll":
+            func pixels(_ v: Double) -> Int32 { Int32(max(-100_000, min(100_000, v))) }
             ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2,
-                         wheel1: Int32(e.dy), wheel2: Int32(e.dx), wheel3: 0)
+                         wheel1: pixels(e.dy), wheel2: pixels(e.dx), wheel3: 0)
         case "key":
-            ev = CGEvent(keyboardEventSource: eventSource, virtualKey: CGKeyCode(e.code), keyDown: e.down)
+            guard let code = CGKeyCode(exactly: e.code) else { return }
+            ev = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: e.down)
         default: break
         }
         ev?.flags = CGEventFlags(rawValue: e.flags)
