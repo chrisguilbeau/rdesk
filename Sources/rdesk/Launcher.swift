@@ -285,14 +285,18 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             if let self, found[name] == nil, !typed.contains(name) { defaults.set(typed + [name], forKey: "typed") }
             self?.window.orderOut(nil)
             self?.tellAgent(name)
+            // A session is in the Dock and Cmd-Tab; the window to pick a Mac belongs to rdesk's own icon.
+            NSApp.setActivationPolicy(.regular)
         }
         c.onEnd = { [weak self] reason in
             guard let self else { return }
             session = nil
             tellAgent("")
+            NSApp.setActivationPolicy(.accessory)
             connect.isEnabled = true
             status.stringValue = reason == "disconnected" || reason == "closed" ? "Disconnected." : "Disconnected: \(reason)."
-            window.makeKeyAndOrderFront(nil)
+            // Leaving the Dock can hide the app's windows, so come forward once that is done.
+            DispatchQueue.main.async { self.show() }
         }
         session = c
         c.start()

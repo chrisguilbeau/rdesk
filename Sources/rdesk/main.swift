@@ -56,7 +56,7 @@ case "app":
         exit(0)
     }
     term.resume()
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(.regular)   // in the Dock as well as the menu bar
     withExtendedLifetime((agent, term)) { app.run() }
 case "server":
     // The password is remembered, so it stays the same from one launch to the next.
@@ -88,7 +88,7 @@ case "viewer":
     let shown = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
     shown.setEventHandler { launcher.show() }
     shown.resume()
-    app.setActivationPolicy(.regular)
+    app.setActivationPolicy(.accessory)   // in the Dock only while connected; see Launcher
     app.run()
 case "client":
     guard args.count >= 3 else { usage() }

@@ -43,6 +43,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
+        let main = NSMenu(), top = NSMenuItem(), appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Connect to a Mac…", action: #selector(openViewer), keyEquivalent: "n").target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit rdesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        top.submenu = appMenu
+        main.addItem(top)
+        NSApp.mainMenu = main
         server.onChange = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
         server.onFailure = { [weak self] why in DispatchQueue.main.async { self?.problem = why; self?.refresh() } }
         DistributedNotificationCenter.default().addObserver(
@@ -64,6 +71,30 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
         openViewer()
         return false
+    }
+
+    /// Right-click on the Dock icon. macOS adds Quit itself.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Connect to a Mac…", action: #selector(openViewer), keyEquivalent: "").target = self
+        addSessions(to: menu)
+        return menu
+    }
+
+    private func addSessions(to menu: NSMenu) {
+        for v in viewers where v.isRunning {
+            guard let name = sessions[v.processIdentifier] else { continue }
+            let mi = NSMenuItem(title: "Show \(name)", action: #selector(showSession(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = v
+            menu.addItem(mi)
+        }
+    }
+
+    /// However rdesk is quit: its menus, the Dock, or logging out.
+    func applicationWillTerminate(_ note: Notification) {
+        for v in viewers where v.isRunning { v.terminate() }
+        server.shutdown()
     }
 
     private func startSharing() {
@@ -112,9 +143,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(mi)
         }
         add("Connect to a Mac…", #selector(openViewer))
-        for v in viewers where v.isRunning {
-            if let name = sessions[v.processIdentifier] { add("Show \(name)", #selector(showSession(_:)), v) }
-        }
+        addSessions(to: menu)
         menu.addItem(.separator())
         add("Share This Mac", #selector(toggleSharing), on: sharing)
         if sharing {
@@ -172,8 +201,6 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quit() {
-        for v in viewers where v.isRunning { v.terminate() }
-        server.shutdown()
         NSApp.terminate(nil)
     }
 }
