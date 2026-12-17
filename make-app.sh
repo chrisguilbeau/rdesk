@@ -1,16 +1,18 @@
 #!/bin/sh
-# Builds "build/rdesk Server.app" (menu bar, shares this Mac) and "build/rdesk Viewer.app"
-# (connects to a server). As apps, macOS grants Screen Recording / Accessibility /
-# Microphone to rdesk itself rather than to whatever launched it.
+# Builds build/rdesk.app: a menu bar app that shares this Mac and connects to others.
+# As an app, macOS grants Screen Recording / Accessibility / Microphone to rdesk itself
+# rather than to whatever launched it.
 #
-#   ./make-app.sh                 build both
-#   ./make-app.sh viewer          ... and install the viewer into ~/Applications here
-#   ./make-app.sh server <host>   ... and install + restart the server on <host> over ssh
+#   ./make-app.sh                    build
+#   ./make-app.sh install            ... and install into ~/Applications here, and open it
+#   ./make-app.sh install <host>     ... and install on <host> over ssh, and open it there
+#
+# Installing quits a running rdesk and replaces the older "rdesk Server" and "rdesk Viewer".
 set -e
 cd "$(dirname "$0")"
 # Universal, so the same app runs on Apple silicon and Intel Macs.
 swift build -c release --arch arm64 --arch x86_64
-[ -e icons/Server.icns ] && [ -e icons/Viewer.icns ] || swift icons/make-icons.swift
+[ -e icons/rdesk.icns ] || swift icons/make-icons.swift
 
 # Sign with the self-signed certificate when it exists, so the permissions granted to
 # rdesk survive rebuilds; an ad-hoc signature would lose them every time.
@@ -33,8 +35,8 @@ mkapp() {   # name, bundle id, mode, menu-bar-only, icon
   <key>CFBundleExecutable</key><string>rdesk</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><$4/>
@@ -52,20 +54,17 @@ PLIST
     fi
     echo "built $app"
 }
-mkapp "rdesk Server" local.rdesk server true Server
-mkapp "rdesk Viewer" local.rdesk.viewer viewer false Viewer
+mkapp "rdesk" local.rdesk app true rdesk
 
-case "$1" in
-viewer)
-    mkdir -p ~/Applications
-    rm -rf ~/Applications/"rdesk Viewer.app"
-    cp -R "build/rdesk Viewer.app" ~/Applications/
-    echo "installed ~/Applications/rdesk Viewer.app"
-    ;;
-server)
-    ssh "$2" 'pkill -x rdesk && sleep 2; pkill -9 -x rdesk; mkdir -p ~/Applications; rm -rf ~/Applications/"rdesk Server.app" /tmp/rdesk.log'
-    scp -qr "build/rdesk Server.app" "$2:Applications/"
-    ssh "$2" 'open -n ~/Applications/"rdesk Server.app" --stdout /tmp/rdesk.log --stderr /tmp/rdesk.log'
-    echo "installed and started the server on $2 (log: /tmp/rdesk.log there)"
-    ;;
-esac
+PREPARE='pkill -x rdesk && sleep 2; pkill -9 -x rdesk; mkdir -p ~/Applications; rm -rf ~/Applications/rdesk.app ~/Applications/"rdesk Server.app" ~/Applications/"rdesk Viewer.app" /tmp/rdesk.log'
+if [ "$1" = install ] && [ -n "$2" ]; then
+    ssh "$2" "$PREPARE"
+    scp -qr build/rdesk.app "$2:Applications/"
+    ssh "$2" 'open -n ~/Applications/rdesk.app --stdout /tmp/rdesk.log --stderr /tmp/rdesk.log --args --background'
+    echo "installed and opened rdesk on $2 (log: /tmp/rdesk.log there)"
+elif [ "$1" = install ]; then
+    sh -c "$PREPARE" || true
+    cp -R build/rdesk.app ~/Applications/
+    open ~/Applications/rdesk.app
+    echo "installed and opened ~/Applications/rdesk.app"
+fi

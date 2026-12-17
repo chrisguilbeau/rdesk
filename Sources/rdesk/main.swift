@@ -7,13 +7,12 @@ func usage() -> Never {
     print("""
         usage:
           rdesk server [password] [port]
-              share this Mac's screen (default port 5999); "rdesk Server.app" does the same.
-              Shows a menu bar icon with the status and the command to connect.
+              share this Mac's screen (default port 5999), as "Share This Mac" in rdesk.app does
           rdesk login [on|off]
-              show or set whether "rdesk Server.app" opens at login (run the rdesk inside the app)
+              show or set whether rdesk.app opens at login (run the rdesk inside the app)
           rdesk client <ip> <password> [port] [--sound] [--window] [--sharp]
               view and control a Mac running the server, full screen at this screen's resolution;
-              "rdesk Viewer.app" does the same with a window to pick the Mac.
+              rdesk.app does the same with a window to pick the Mac.
               --sound    play the remote Mac's sound here and send this Mac's microphone;
                          without it, sound stays on the remote Mac
               --window   show the remote display as it is, in a window
@@ -33,12 +32,12 @@ let useMic = CommandLine.arguments.contains("--sound") || CommandLine.arguments.
 let windowed = CommandLine.arguments.contains("--window")
 var args = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
 // Opened as an app (double-click, or macOS reopening it after a permission change):
-// the bundle says whether it is the server or the viewer.
+// the menu bar part, which opens the viewer as a second process of the same program.
 if args.isEmpty, let mode = Bundle.main.object(forInfoDictionaryKey: "RDMode") as? String {
     args = [mode]
     // Opened at login there is nowhere for the output to go: keep the log where a deploy puts it.
     var st = stat()
-    if mode == "server", fstat(1, &st) == 0, st.st_mode & S_IFMT == S_IFCHR, isatty(1) == 0 {
+    if fstat(1, &st) == 0, st.st_mode & S_IFMT == S_IFCHR, isatty(1) == 0 {
         freopen("/tmp/rdesk.log", "a", stdout)
         dup2(1, 2)
     }
@@ -47,6 +46,18 @@ if args.isEmpty, let mode = Bundle.main.object(forInfoDictionaryKey: "RDMode") a
 let app = NSApplication.shared
 
 switch args.first {
+case "app":
+    let agent = Agent()
+    app.delegate = agent
+    signal(SIGTERM, SIG_IGN)
+    let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    term.setEventHandler {
+        agent.server.shutdown()
+        exit(0)
+    }
+    term.resume()
+    app.setActivationPolicy(.accessory)
+    withExtendedLifetime((agent, term)) { app.run() }
 case "server":
     // The password is remembered, so it stays the same from one launch to the next.
     let defaults = UserDefaults.standard
@@ -54,11 +65,11 @@ case "server":
     defaults.set(password, forKey: "password")
     let port = args.count > 2 ? UInt16(args[2]) ?? 5999 : 5999
     let server = Server()
+    server.onFailure = { _ in exit(1) }
     do { try server.start(port: port, password: password) } catch {
         print("cannot start: \(error)")
         exit(1)
     }
-    let menu = ServerMenu(server: server)
     // Clean up when asked to stop (pkill, logout), not only when quit from the menu.
     signal(SIGTERM, SIG_IGN)
     let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -68,10 +79,15 @@ case "server":
     }
     term.resume()
     app.setActivationPolicy(.accessory)
-    withExtendedLifetime(menu) { app.run() }
+    withExtendedLifetime(server) { app.run() }
 case "viewer":
     let launcher = Launcher()
     app.delegate = launcher
+    // The menu bar part asks for the window this way when the viewer is already open.
+    signal(SIGUSR1, SIG_IGN)
+    let shown = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+    shown.setEventHandler { launcher.show() }
+    shown.resume()
     app.setActivationPolicy(.regular)
     app.run()
 case "client":
@@ -86,7 +102,7 @@ case "client":
     app.run()
 case "login":
     guard LoginItem.available else {
-        print("run the rdesk inside the app: \"rdesk Server.app/Contents/MacOS/rdesk\" login on")
+        print("run the rdesk inside the app: rdesk.app/Contents/MacOS/rdesk login on")
         exit(1)
     }
     if args.count > 1 {

@@ -1,0 +1,179 @@
+import AppKit
+import ServiceManagement
+
+/// "Open at Login", as listed in System Settings > General > Login Items.
+/// Only an app bundle can be a login item.
+enum LoginItem {
+    static var available: Bool { Bundle.main.bundleURL.pathExtension == "app" }
+    static var enabled: Bool { SMAppService.mainApp.status == .enabled }
+    /// Returns nil when done, or what went wrong.
+    static func set(_ on: Bool) -> String? {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+}
+
+/// How a viewer tells the menu bar part what it shows: "<process id> <name of the Mac, or nothing>".
+let viewerNote = Notification.Name("local.rdesk.viewer.session")
+
+/// The menu bar part of rdesk.app: shares this Mac if asked to, and opens the viewer.
+///
+/// Each viewer is another process of the same program, one per Mac being viewed. It has to be: the server's virtual
+/// microphone takes everything its own process plays off the speakers, so in one process the
+/// sound of a Mac being viewed would end up there too.
+final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let server = Server()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let defaults = UserDefaults.standard
+    private var viewers: [Process] = []
+    private var sessions: [Int32: String] = [:]   // viewers that are connected, by process: the Mac's name
+    private var problem: String?
+
+    /// Off until switched on, except where the old server app was in use (it left a password).
+    private var sharing: Bool {
+        get { defaults.object(forKey: "share") as? Bool ?? (defaults.string(forKey: "password") != nil) }
+        set { defaults.set(newValue, forKey: "share") }
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        server.onChange = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
+        server.onFailure = { [weak self] why in DispatchQueue.main.async { self?.problem = why; self?.refresh() } }
+        DistributedNotificationCenter.default().addObserver(
+            forName: viewerNote, object: nil, queue: .main) { [weak self] note in
+            guard let parts = (note.object as? String)?.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false),
+                  parts.count == 2, let pid = Int32(parts[0]) else { return }
+            self?.sessions[pid] = parts[1].isEmpty ? nil : String(parts[1])
+        }
+        if sharing { startSharing() }
+        refresh()
+
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let atLogin = event?.eventID == kAEOpenApplication
+            && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if !atLogin, !CommandLine.arguments.contains("--background") { openViewer() }
+    }
+
+    /// Opening the app again (Finder, Spotlight) while it is in the menu bar.
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openViewer()
+        return false
+    }
+
+    private func startSharing() {
+        // The password is remembered, so it stays the same from one launch to the next.
+        let password = defaults.string(forKey: "password") ?? randomPassword()
+        defaults.set(password, forKey: "password")
+        problem = nil
+        do { try server.start(port: 5999, password: password) } catch { problem = "\(error)" }
+    }
+
+    @objc private func openViewer() {
+        viewers.removeAll { !$0.isRunning }
+        // One that is not connected is still showing its list of Macs: use that.
+        if let idle = viewers.first(where: { sessions[$0.processIdentifier] == nil }) {
+            kill(idle.processIdentifier, SIGUSR1)
+            return
+        }
+        let p = Process()
+        p.executableURL = Bundle.main.executableURL
+        p.arguments = ["viewer"]
+        do { try p.run(); viewers.append(p) } catch { print("cannot open the viewer: \(error)") }
+    }
+
+    // MARK: Menu
+
+    private var permitted: Bool { CGPreflightScreenCaptureAccess() && AXIsProcessTrusted() }
+
+    private func refresh() {
+        let name = !sharing ? "eye" : problem != nil || !permitted ? "display.trianglebadge.exclamationmark"
+            : server.client != nil ? "play.display" : "display"
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: "rdesk")
+            ?? NSImage(systemSymbolName: "display", accessibilityDescription: "rdesk")
+        item.button?.image = image
+        item.button?.title = image == nil ? "rdesk" : ""
+        item.button?.toolTip = "rdesk"
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refresh()
+        menu.removeAllItems()
+        func add(_ title: String, _ action: Selector? = nil, _ object: Any? = nil, on: Bool = false) {
+            let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = object
+            mi.state = on ? .on : .off
+            menu.addItem(mi)
+        }
+        add("Connect to a Mac…", #selector(openViewer))
+        for v in viewers where v.isRunning {
+            if let name = sessions[v.processIdentifier] { add("Show \(name)", #selector(showSession(_:)), v) }
+        }
+        menu.addItem(.separator())
+        add("Share This Mac", #selector(toggleSharing), on: sharing)
+        if sharing {
+            if let problem {
+                add("Cannot share: \(problem)")
+            } else {
+                add(server.client.map { "Connected: \($0)" } ?? "Nobody is connected")
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                add("Screen Recording needed: open Settings, then reopen rdesk", #selector(openSettings(_:)), "Privacy_ScreenCapture")
+            }
+            if !AXIsProcessTrusted() {
+                add("Accessibility needed: open Settings, then reopen rdesk", #selector(openSettings(_:)), "Privacy_Accessibility")
+            }
+            add("Password: \(server.password)", #selector(copy(_:)), server.password)
+            for ip in localIPs() { add("Address: \(ip)", #selector(copy(_:)), ip) }
+        }
+        menu.addItem(.separator())
+        if LoginItem.available { add("Open at Login", #selector(toggleLogin), on: LoginItem.enabled) }
+        add("Quit rdesk", #selector(quit))
+    }
+
+    @objc private func showSession(_ sender: NSMenuItem) {
+        guard let v = sender.representedObject as? Process, v.isRunning else { return }
+        kill(v.processIdentifier, SIGUSR1)
+    }
+
+    @objc private func toggleSharing() {
+        sharing.toggle()
+        if sharing { startSharing() } else { server.stop() }
+        refresh()
+    }
+
+    @objc private func openSettings(_ sender: NSMenuItem) {
+        guard let pane = sender.representedObject as? String,
+              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func copy(_ sender: NSMenuItem) {
+        guard let text = sender.representedObject as? String else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    @objc private func toggleLogin() {
+        if let problem = LoginItem.set(!LoginItem.enabled) {
+            print("open at login: \(problem)")
+            let alert = NSAlert()
+            alert.messageText = "Could not change Open at Login"
+            alert.informativeText = problem
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+    }
+
+    @objc private func quit() {
+        for v in viewers where v.isRunning { v.terminate() }
+        server.shutdown()
+        NSApp.terminate(nil)
+    }
+}

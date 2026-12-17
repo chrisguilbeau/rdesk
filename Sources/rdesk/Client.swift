@@ -287,6 +287,13 @@ final class Client: NSObject, NSWindowDelegate {
         onConnected?()
     }
 
+    /// Brings the session's window forward.
+    func show() {
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
     /// Ends the session and puts the screen back.
     func end(_ reason: String) {
         guard !ended else { return }

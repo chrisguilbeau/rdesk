@@ -145,6 +145,8 @@ final class Conn {
 final class ClipboardSync {
     private let pb = NSPasteboard.general
     private var last: Int
+    private var text: String?   // what both sides last agreed on; the same text is not sent back,
+                                // or two Macs viewing each other would pass it around for ever
     private let timer = DispatchSource.makeTimerSource(queue: .main)
 
     init(onLocalChange: @escaping (String) -> Void) {
@@ -153,13 +155,17 @@ final class ClipboardSync {
         timer.setEventHandler { [unowned self] in
             guard pb.changeCount != last else { return }
             last = pb.changeCount
-            if let s = pb.string(forType: .string), !s.isEmpty { onLocalChange(s) }
+            if let s = pb.string(forType: .string), !s.isEmpty, s != text {
+                text = s
+                onLocalChange(s)
+            }
         }
         timer.resume()
     }
 
     func apply(_ text: String) {
         DispatchQueue.main.async { [self] in
+            self.text = text
             pb.clearContents()
             pb.setString(text, forType: .string)
             last = pb.changeCount

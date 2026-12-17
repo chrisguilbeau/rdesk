@@ -24,7 +24,32 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var typed: [String] { UserDefaults.standard.stringArray(forKey: "typed") ?? [] }
     private let defaults = UserDefaults.standard
 
+    /// Brings the viewer forward: the session if there is one, otherwise the window to pick a Mac.
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let session { session.show() } else { window.makeKeyAndOrderFront(nil) }
+    }
+
+    private func tellAgent(_ name: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            viewerNote, object: "\(getpid()) \(name)", userInfo: nil, deliverImmediately: true)
+    }
+
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        show()
+        return false
+    }
+
+    /// Settings from when the viewer was an app of its own.
+    private func importOldSettings() {
+        guard defaults.object(forKey: "address") == nil, let old = UserDefaults(suiteName: "local.rdesk.viewer") else { return }
+        for key in ["address", "typed", "fullScreen", "mic", "sharp"] {
+            if let v = old.object(forKey: key) { defaults.set(v, forKey: key) }
+        }
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
+        importOldSettings()
         defaults.register(defaults: ["fullScreen": true, "mic": false, "sharp": true])
         buildMenu()
         buildWindow()
@@ -60,7 +85,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         address.completes = true
         address.stringValue = defaults.string(forKey: "address") ?? ""
         address.addItems(withObjectValues: typed)
-        password.placeholderString = "shown in the server's menu"
+        password.placeholderString = "shown in that Mac's rdesk menu"
         password.stringValue = Keychain.load(mac(address.stringValue)) ?? ""
         full.state = defaults.bool(forKey: "fullScreen") ? .on : .off
         mic.state = defaults.bool(forKey: "mic") ? .on : .off
@@ -98,7 +123,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         ])
         window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = "rdesk Viewer"
+        window.title = "Connect to a Mac"
         window.contentView = content
         window.setContentSize(content.fittingSize)
         window.center()
@@ -114,7 +139,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             nearby = [:]
             let links = linkNames()
             for r in results {
-                guard case .service(let name, _, _, _) = r.endpoint else { continue }
+                guard case .service(let name, _, _, _) = r.endpoint, name != Host.current().localizedName else { continue }
                 let usable = r.interfaces.filter { $0.type != .loopback && links[$0.name] != nil }
                 if usable.isEmpty { nearby[name] = (r.endpoint, nil) }
                 for i in usable { nearby["\(name) (\(links[i.name]!))"] = (r.endpoint, i) }
@@ -259,10 +284,12 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             Keychain.save(pw, for: self?.mac(name) ?? name)
             if let self, found[name] == nil, !typed.contains(name) { defaults.set(typed + [name], forKey: "typed") }
             self?.window.orderOut(nil)
+            self?.tellAgent(name)
         }
         c.onEnd = { [weak self] reason in
             guard let self else { return }
             session = nil
+            tellAgent("")
             connect.isEnabled = true
             status.stringValue = reason == "disconnected" || reason == "closed" ? "Disconnected." : "Disconnected: \(reason)."
             window.makeKeyAndOrderFront(nil)

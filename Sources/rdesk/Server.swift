@@ -96,12 +96,12 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     private let link = ConnBox()   // the connection, for the video queue
     private let virtualScreen = VirtualScreen()
     private var target: CGDirectDisplayID?   // display to share; nil = main
-    private var listener: NWListener!
+    private var listener: NWListener?
     private var conn: Conn?
     private var stream: SCStream?
     private var starting = false
     private var displayID = CGMainDisplayID()
-    private var clip: ClipboardSync!
+    private var clip: ClipboardSync?
     private let eventSource = CGEventSource(stateID: .hidSystemState)
     private var micOut: AudioPlayer?   // where the client's microphone is played; nil = nowhere
     private var systemAudio: AnyObject?   // while set, this Mac's sound goes to the client instead of its speakers
@@ -109,7 +109,10 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     private(set) var port: UInt16 = 5999
     private(set) var password = ""
     private(set) var client: String?   // address of the connected client
-    var onChange: (() -> Void)?        // the client connected or disconnected
+    var onChange: (() -> Void)?        // the client connected or disconnected, or sharing failed
+    /// Called when the port cannot be used, after a few tries.
+    var onFailure: ((String) -> Void)?
+    private var prepared = false
 
     func start(port: UInt16, password: String) throws {
         self.port = port
@@ -129,7 +132,32 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         clip = ClipboardSync { [unowned self] text in
             q.async { self.conn?.send(.clip, Data(text.utf8)) }
         }
+        if !prepared { prepare() }
+        try listen(triesLeft: 5)
+        q.async { self.setUpMicrophone() }
 
+        print("rdesk server listening on port \(port)")
+        // Only a person at a terminal gets the password; a log file must not hold it.
+        let shown = isatty(1) != 0 ? password : "<password>"
+        print("connect with" + (isatty(1) != 0 ? ":" : " (the password is in the rdesk menu):"))
+        for ip in localIPs() { print("  rdesk client \(ip) \(shown)" + (port == 5999 ? "" : " \(port)")) }
+    }
+
+    /// Stops sharing: drops the client, the listener and the virtual microphone. `start` works again after.
+    func stop() {
+        q.sync {
+            conn?.close()
+            listener?.cancel()
+            listener = nil
+            micTap = nil
+            micOut = nil
+        }
+        clip = nil
+        print("rdesk server stopped")
+    }
+
+    private func prepare() {
+        prepared = true
         // The client draws the cursor itself, so it never lags; tell it when the shape changes.
         cursorTimer.schedule(deadline: .now(), repeating: 1.0 / 30)
         cursorTimer.setEventHandler { [unowned self] in
@@ -157,13 +185,25 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             q.async { self.conn?.send(.cursor, d) }
         }
         cursorTimer.resume()
+    }
 
-        listener = try NWListener(using: netParams(password: password), on: NWEndpoint.Port(rawValue: port)!)
+    private func listen(triesLeft: Int) throws {
+        let listener = try NWListener(using: netParams(password: password), on: NWEndpoint.Port(rawValue: port)!)
+        self.listener = listener
         listener.service = NWListener.Service(name: Host.current().localizedName, type: bonjourType)
-        listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state {
-                print("cannot listen on port \(port): \(e)")
-                exit(1)
+        listener.stateUpdateHandler = { [unowned self, unowned listener] state in
+            guard case .failed(let e) = state, self.listener === listener else { return }
+            listener.cancel()
+            print("cannot listen on port \(port): \(e)")
+            guard triesLeft > 0 else {
+                self.listener = nil
+                onFailure?("\(e)")
+                return
+            }
+            // The port may still be closing from a moment ago.
+            q.asyncAfter(deadline: .now() + 1) { [self] in
+                guard self.listener === listener else { return }
+                try? listen(triesLeft: triesLeft - 1)
             }
         }
         listener.newConnectionHandler = { [unowned self] nc in
@@ -183,13 +223,6 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             c.start(queue: q)
         }
         listener.start(queue: q)
-        q.async { self.setUpMicrophone() }
-
-        print("rdesk server listening on port \(port)")
-        // Only a person at a terminal gets the password; a log file must not hold it.
-        let shown = isatty(1) != 0 ? password : "<password>"
-        print("connect with" + (isatty(1) != 0 ? ":" : " (the password is in the rdesk menu):"))
-        for ip in localIPs() { print("  rdesk client \(ip) \(shown)" + (port == 5999 ? "" : " \(port)")) }
     }
 
     /// Removes what would otherwise outlive the process (the virtual microphone device).
@@ -233,7 +266,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             case .input:
                 if let e = try? JSONDecoder().decode(InputEvent.self, from: data) { self.inject(e) }
             case .clip:
-                self.clip.apply(String(decoding: data, as: UTF8.self))
+                self.clip?.apply(String(decoding: data, as: UTF8.self))
             case .size:
                 let size = (try? JSONDecoder().decode(ScreenSize.self, from: data)) ?? ScreenSize()
                 self.stopCapture()
@@ -403,6 +436,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         let player = AudioPlayer(channels: 1)
         player.prepare()
         q.asyncAfter(deadline: .now() + 1.5) { [self] in
+            guard listener != nil else { return }   // sharing was switched off meanwhile
             guard let tap = TapMicrophone() else { return print("client microphone: unavailable") }
             micTap = tap
             micOut = player
