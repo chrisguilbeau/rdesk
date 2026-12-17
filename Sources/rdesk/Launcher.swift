@@ -6,7 +6,7 @@ import SystemConfiguration
 final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private var window: NSWindow!
     private let address = NSComboBox()
-    private let password = NSSecureTextField()
+    private let keyField = NSSecureTextField()
     private let full = NSButton(checkboxWithTitle: "Full screen, at this screen's resolution", target: nil, action: nil)
     private let mic = NSButton(checkboxWithTitle: "Use this Mac's speakers and microphone", target: nil, action: nil)
     private let quality = NSPopUpButton()
@@ -61,7 +61,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
-    // Without an Edit menu, Cmd-V would not paste into the password field.
+    // Without an Edit menu, Cmd-V would not paste into the key field.
     private func buildMenu() {
         let main = NSMenu()
         let appMenu = NSMenu()
@@ -85,8 +85,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         address.completes = true
         address.stringValue = defaults.string(forKey: "address") ?? ""
         address.addItems(withObjectValues: typed)
-        password.placeholderString = "shown in that Mac's rdesk menu"
-        password.stringValue = Keychain.load(mac(address.stringValue)) ?? ""
+        showKey()
         full.state = defaults.bool(forKey: "fullScreen") ? .on : .off
         mic.state = defaults.bool(forKey: "mic") ? .on : .off
         quality.addItems(withTitles: ["Sharpest: full resolution, about 30 frames a second",
@@ -100,7 +99,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "Mac:"), address],
-            [NSTextField(labelWithString: "Password:"), password],
+            [NSTextField(labelWithString: "Network key:"), keyField],
             [NSTextField(labelWithString: "Picture:"), quality],
             [NSGridCell.emptyContentView, full],
             [NSGridCell.emptyContentView, mic],
@@ -128,18 +127,21 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         window.setContentSize(content.fittingSize)
         window.center()
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(password.stringValue.isEmpty && !address.stringValue.isEmpty ? password : address)
+        window.makeFirstResponder(NetworkKey.current == nil ? keyField : address)
     }
 
     /// Lists the Macs running the rdesk server on this network.
     private func browse() {
-        let b = NWBrowser(for: .bonjour(type: bonjourType, domain: nil), using: .tcp)
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: bonjourType, domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
             nearby = [:]
             let links = linkNames()
+            let ours = NetworkKey.current.map(NetworkKey.fingerprint)
             for r in results {
                 guard case .service(let name, _, _, _) = r.endpoint, name != Host.current().localizedName else { continue }
+                // Only Macs in this network (all of them while there is no key yet).
+                if let ours, case .bonjour(let txt) = r.metadata, txt["net"] != ours { continue }
                 let usable = r.interfaces.filter { $0.type != .loopback && links[$0.name] != nil }
                 if usable.isEmpty { nearby[name] = (r.endpoint, nil) }
                 for i in usable { nearby["\(name) (\(links[i.name]!))"] = (r.endpoint, i) }
@@ -160,10 +162,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
         address.removeAllItems()
         address.addItems(withObjectValues: names)
-        if address.stringValue.isEmpty, let first = names.first {
-            address.stringValue = first
-            password.stringValue = Keychain.load(mac(first)) ?? ""
-        }
+        if address.stringValue.isEmpty, let first = names.first { address.stringValue = first }
     }
 
     /// Bonjour stops at the edge of the local network, so Macs elsewhere are found through
@@ -221,7 +220,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         }
     }
 
-    /// "cg-m1 (Thunderbolt)" -> "cg-m1": the Mac an entry stands for, which is what its password is saved under.
+    /// "cg-m1 (Thunderbolt)" -> "cg-m1": the Mac an entry stands for.
     private func mac(_ entry: String) -> String {
         guard entry.hasSuffix(")"), let r = entry.range(of: " (", options: .backwards) else { return entry }
         return String(entry[..<r.lowerBound])
@@ -244,19 +243,44 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         return names
     }
 
-    func comboBoxSelectionDidChange(_ note: Notification) {
-        guard address.indexOfSelectedItem >= 0,
-              let name = address.itemObjectValue(at: address.indexOfSelectedItem) as? String else { return }
-        password.stringValue = Keychain.load(mac(name)) ?? ""
+    private func showKey() {
+        keyField.stringValue = ""
+        keyField.placeholderString = NetworkKey.current.map { "network \(NetworkKey.fingerprint($0)); type to change it" }
+            ?? "the same words on each of your Macs"
     }
 
     @objc private func connectNow() {
         guard session == nil else { return }
         let name = address.stringValue.trimmingCharacters(in: .whitespaces)
-        var pw = password.stringValue
-        if pw.isEmpty { pw = Keychain.load(mac(name)) ?? "" }
-        guard !name.isEmpty, !pw.isEmpty else {
-            status.stringValue = "Choose a Mac and enter the password shown in its rdesk menu."
+        guard !name.isEmpty else {
+            status.stringValue = "Choose a Mac or type its address."
+            return
+        }
+        // New words: make the key from them first (slow on purpose), then connect with it.
+        let words = keyField.stringValue
+        if !words.isEmpty {
+            if let problem = keyProblem(words) {
+                status.stringValue = problem
+                return
+            }
+            status.stringValue = "Making the key…"
+            connect.isEnabled = false
+            DispatchQueue.global().async {
+                let key = NetworkKey.derive(words)
+                DispatchQueue.main.async { [self] in
+                    NetworkKey.save(key)
+                    showKey()
+                    connect.isEnabled = true
+                    browser?.cancel()   // list again, for the Macs in this network
+                    browse()
+                    connectNow()
+                }
+            }
+            return
+        }
+        guard let key = NetworkKey.current else {
+            status.stringValue = "Type your network key: the same words on each of your Macs."
+            window.makeFirstResponder(keyField)
             return
         }
         let endpoint: NWEndpoint
@@ -277,11 +301,10 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
 
         status.stringValue = "Connecting to \(name)…"
         connect.isEnabled = false
-        let c = Client(name: name, endpoint: endpoint, password: pw, mic: mic.state == .on, fullScreen: full.state == .on,
+        let c = Client(name: name, endpoint: endpoint, key: key, mic: mic.state == .on, fullScreen: full.state == .on,
                        maxWidth: sharp ? 8192 : 3840)
         c.interface = interface
         c.onConnected = { [weak self] in
-            Keychain.save(pw, for: self?.mac(name) ?? name)
             if let self, found[name] == nil, !typed.contains(name) { defaults.set(typed + [name], forKey: "typed") }
             self?.window.orderOut(nil)
             self?.tellAgent(name)

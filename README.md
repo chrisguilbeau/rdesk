@@ -1,6 +1,6 @@
 # rdesk
 
-Remote desktop for Macs. Put the same app on each Mac. Any of them can connect to any other that has sharing turned on, and you can have several open at once. It needs macOS 14 or later and works on Intel and Apple silicon.
+Remote desktop for Macs. Put the same app on each Mac and give each one the same network key. Any of them can connect to any other that has sharing turned on, and you can have several open at once. It needs macOS 14 or later and works on Intel and Apple silicon.
 
 [Download the latest release](https://github.com/chrisguilbeau/rdesk/releases/latest)
 
@@ -8,7 +8,7 @@ The remote desktop resizes to match your screen. In full screen, shortcuts like 
 
 ## How it works
 
-It's written in Swift. ScreenCaptureKit captures the screen, VideoToolbox encodes it as HEVC, and everything goes over one TLS connection. Sound uses Core Audio taps, so there's no audio driver to install. Resizing the desktop uses CGVirtualDisplay, a private Apple API that a macOS update could break.
+It's written in Swift. ScreenCaptureKit captures the screen, VideoToolbox encodes it as HEVC, and everything goes over one TLS connection, encrypted with a key made from your network key. Sound uses Core Audio taps, so there's no audio driver to install. Resizing the desktop uses CGVirtualDisplay, a private Apple API that a macOS update could break.
 
 Most of the speed comes from cutting the screen into 8 strips and only encoding the ones that changed. On an M1 at 5120x2880, one strip takes about 8 ms and the whole screen takes about 36 ms. If the network falls behind, it skips to the newest frame. The Mac in front of you draws the mouse pointer itself, so the pointer doesn't lag.
 
@@ -16,10 +16,11 @@ Most of the speed comes from cutting the screen into 8 strips and only encoding 
 
 1. Put rdesk on each Mac and open it.
 2. macOS will block it the first time because it isn't notarized. Go to System Settings > Privacy & Security and click Open Anyway.
-3. On a Mac you want to control, choose Share This Mac from rdesk's menu bar icon. Sharing is off until you do. Allow Screen Recording and Accessibility, then quit and reopen rdesk.
-4. On the other Mac, pick it from the list and type the password shown in its rdesk menu.
+3. Choose Set Network Key from rdesk's menu bar icon and type a few words, the same on each Mac. rdesk turns them into a key with 2 million rounds of PBKDF2 and keeps only the key, in your keychain.
+4. On a Mac you want to control, choose Share This Mac from the same menu. Sharing is off until you do. Allow Screen Recording and Accessibility, then quit and reopen rdesk.
+5. On the other Mac, pick it from the list. Only Macs with your network key are listed.
 
-A Mac that is sharing listens on TCP port 5999. Use it on a network you trust or over Tailscale, and don't open the port to the internet.
+A Mac that is sharing listens on TCP port 5999. Use it on a network you trust or over Tailscale, and don't open the port to the internet. Anyone with your network key can connect to every Mac that is sharing, so pick words that are hard to guess.
 
 To build it yourself, run `./make-app.sh`. The app ends up in `build/`.
 

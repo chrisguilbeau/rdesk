@@ -202,7 +202,7 @@ final class KeyWindow: NSWindow {
 
 /// One viewing session: connects, then shows the remote Mac and forwards input to it.
 final class Client: NSObject, NSWindowDelegate {
-    private let name: String, endpoint: NWEndpoint, password: String, useMic: Bool
+    private let name: String, endpoint: NWEndpoint, key: Data, useMic: Bool
     private var fullScreen: Bool
     private var windowedFrame = NSRect.zero
     private let windowedStyle: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -231,15 +231,15 @@ final class Client: NSObject, NSWindowDelegate {
     /// The network link to connect over; nil lets macOS choose.
     var interface: NWInterface?
 
-    init(name: String, endpoint: NWEndpoint, password: String, mic: Bool, fullScreen: Bool, maxWidth: Int = 0) {
+    init(name: String, endpoint: NWEndpoint, key: Data, mic: Bool, fullScreen: Bool, maxWidth: Int = 0) {
         self.maxWidth = maxWidth
-        self.name = name; self.endpoint = endpoint; self.password = password
+        self.name = name; self.endpoint = endpoint; self.key = key
         self.fullScreen = fullScreen; useMic = mic
     }
 
-    /// Connects; the window appears once the server has accepted the password.
+    /// Connects; the window appears once the server has accepted the network key.
     func start() {
-        let params = netParams(password: password)
+        let params = netParams(key: key)
         params.requiredInterface = interface
         let c = Conn(NWConnection(to: endpoint, using: params))
         c.onReady = { [weak self] in self?.connected() }

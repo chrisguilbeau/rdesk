@@ -6,11 +6,14 @@ setvbuf(stdout, nil, _IOLBF, 0)
 func usage() -> Never {
     print("""
         usage:
-          rdesk server [password] [port]
+          rdesk key
+              set this Mac's network key: Macs with the same key can connect to each other
+              (asks for the words; RDESK_KEY=<words> also works for any command)
+          rdesk server [port]
               share this Mac's screen (default port 5999), as "Share This Mac" in rdesk.app does
           rdesk login [on|off]
               show or set whether rdesk.app opens at login (run the rdesk inside the app)
-          rdesk client <ip> <password> [port] [--sound] [--window] [--sharp]
+          rdesk client <ip> [port] [--sound] [--window] [--sharp]
               view and control a Mac running the server, full screen at this screen's resolution;
               rdesk.app does the same with a window to pick the Mac.
               --sound    play the remote Mac's sound here and send this Mac's microphone;
@@ -23,9 +26,13 @@ func usage() -> Never {
     exit(1)
 }
 
-func randomPassword() -> String {
-    let chars = Array("abcdefghjkmnpqrstuvwxyz23456789")
-    return String((0..<10).map { _ in chars.randomElement()! })
+/// This Mac's network key, or the reason to stop.
+func requireKey() -> Data {
+    guard let key = NetworkKey.current else {
+        print("no network key: run `rdesk key`, or choose Network Key in the rdesk menu")
+        exit(1)
+    }
+    return key
 }
 
 let useMic = CommandLine.arguments.contains("--sound") || CommandLine.arguments.contains("--mic")
@@ -60,14 +67,10 @@ case "app":
     setDockIcon("Server")
     withExtendedLifetime((agent, term)) { app.run() }
 case "server":
-    // The password is remembered, so it stays the same from one launch to the next.
-    let defaults = UserDefaults.standard
-    let password = args.count > 1 ? args[1] : defaults.string(forKey: "password") ?? randomPassword()
-    defaults.set(password, forKey: "password")
-    let port = args.count > 2 ? UInt16(args[2]) ?? 5999 : 5999
+    let port = args.count > 1 ? UInt16(args[1]) ?? 5999 : 5999
     let server = Server()
     server.onFailure = { _ in exit(1) }
-    do { try server.start(port: port, password: password) } catch {
+    do { try server.start(port: port, key: requireKey()) } catch {
         print("cannot start: \(error)")
         exit(1)
     }
@@ -93,15 +96,36 @@ case "viewer":
     setDockIcon("Viewer")
     app.run()
 case "client":
-    guard args.count >= 3 else { usage() }
-    let port = args.count > 3 ? UInt16(args[3]) ?? 5999 : 5999
+    guard args.count >= 2 else { usage() }
+    let port = args.count > 2 ? UInt16(args[2]) ?? 5999 : 5999
     let client = Client(name: args[1], endpoint: .hostPort(host: NWEndpoint.Host(args[1]), port: NWEndpoint.Port(rawValue: port)!),
-                        password: args[2], mic: useMic, fullScreen: !windowed,
+                        key: requireKey(), mic: useMic, fullScreen: !windowed,
                         maxWidth: CommandLine.arguments.contains("--sharp") ? 8192 : 0)
     client.onEnd = { _ in exit(0) }
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async { client.start() }
     app.run()
+case "key":
+    // Asked for, not taken from the command line, where other programs could read it.
+    let words: String
+    if isatty(0) != 0 {
+        guard let a = getpass("Network key: ").map({ String(cString: $0) }),
+              let b = getpass("Again: ").map({ String(cString: $0) }), a == b else {
+            print("the two did not match")
+            exit(1)
+        }
+        words = a
+    } else {
+        words = readLine() ?? ""
+    }
+    guard let problem = keyProblem(words) else {
+        let key = NetworkKey.derive(words)
+        NetworkKey.save(key)
+        print("network key set: network \(NetworkKey.fingerprint(key)); reopen rdesk.app if it is sharing")
+        exit(0)
+    }
+    print(problem)
+    exit(1)
 case "login":
     guard LoginItem.available else {
         print("run the rdesk inside the app: rdesk.app/Contents/MacOS/rdesk login on")
@@ -117,9 +141,9 @@ case "login":
     print("open at login: \(LoginItem.enabled ? "on" : "off")")
     exit(0)
 case "probe":
-    // Diagnostic: rdesk probe <ip> <password> [seconds] [--sharp] [--tone] [--click]
-    guard args.count >= 3 else { usage() }
-    let probe = Probe(host: args[1], password: args[2], seconds: args.count > 3 ? Double(args[3]) ?? 15 : 15,
+    // Diagnostic: rdesk probe <ip> [seconds] [--sharp] [--tone] [--click]
+    guard args.count >= 2 else { usage() }
+    let probe = Probe(host: args[1], key: requireKey(), seconds: args.count > 2 ? Double(args[2]) ?? 15 : 15,
                       flags: Set(CommandLine.arguments.filter { $0.hasPrefix("--") }))
     probe.start()
     dispatchMain()

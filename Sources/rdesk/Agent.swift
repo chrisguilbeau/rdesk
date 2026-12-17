@@ -34,6 +34,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var problem: String?
 
     /// Off until switched on, except where the old server app was in use (it left a password).
+    /// Without a network key it stays off in effect, and the menu says why.
     private var sharing: Bool {
         get { defaults.object(forKey: "share") as? Bool ?? (defaults.string(forKey: "password") != nil) }
         set { defaults.set(newValue, forKey: "share") }
@@ -98,11 +99,51 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startSharing() {
-        // The password is remembered, so it stays the same from one launch to the next.
-        let password = defaults.string(forKey: "password") ?? randomPassword()
-        defaults.set(password, forKey: "password")
         problem = nil
-        do { try server.start(port: 5999, password: password) } catch { problem = "\(error)" }
+        guard let key = NetworkKey.current else {
+            problem = "no network key yet"
+            return
+        }
+        do { try server.start(port: 5999, key: key) } catch { problem = "\(error)" }
+    }
+
+    /// Asks for the network key. Returns false if cancelled.
+    @discardableResult @objc private func setKey() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Network Key"
+        alert.informativeText = "Type the same words on each of your Macs. Any Mac with them can connect to any other that shares its screen. rdesk keeps only a key made from the words, in your keychain."
+        let words = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 280, height: 24))
+        words.placeholderString = "a few words, 12 characters or more"
+        let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        again.placeholderString = "the same again"
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 54))
+        box.addSubview(words)
+        box.addSubview(again)
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Set Key")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = words
+        NSApp.activate(ignoringOtherApps: true)
+        while true {
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            if let problem = keyProblem(words.stringValue) {
+                alert.informativeText = problem
+            } else if words.stringValue != again.stringValue {
+                alert.informativeText = "The two did not match. Type them again."
+                again.stringValue = ""
+            } else {
+                break
+            }
+        }
+        let key = NetworkKey.derive(words.stringValue)   // well under a second on Apple silicon, a few on Intel
+        NetworkKey.save(key)
+        print("network key set: network \(NetworkKey.fingerprint(key))")
+        if sharing {
+            server.stop()
+            startSharing()
+        }
+        refresh()
+        return true
     }
 
     @objc private func openViewer() {
@@ -158,10 +199,14 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !AXIsProcessTrusted() {
                 add("Accessibility needed: open Settings, then reopen rdesk", #selector(openSettings(_:)), "Privacy_Accessibility")
             }
-            add("Password: \(server.password)", #selector(copy(_:)), server.password)
             for ip in localIPs() { add("Address: \(ip)", #selector(copy(_:)), ip) }
         }
         menu.addItem(.separator())
+        if let key = NetworkKey.current {
+            add("Network Key: \(NetworkKey.fingerprint(key))  (Change…)", #selector(setKey))
+        } else {
+            add("Set Network Key…", #selector(setKey))
+        }
         if LoginItem.available { add("Open at Login", #selector(toggleLogin), on: LoginItem.enabled) }
         add("Quit rdesk", #selector(quit))
     }
@@ -172,6 +217,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleSharing() {
+        if !sharing, NetworkKey.current == nil, !setKey() { return }
         sharing.toggle()
         if sharing { startSharing() } else { server.stop() }
         refresh()

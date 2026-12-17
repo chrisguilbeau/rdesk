@@ -1,9 +1,10 @@
 import AppKit
 import CoreMedia
+import CommonCrypto
 import CryptoKit
 import Network
 
-// Wire format: one TCP connection (TLS, keyed by the shared password).
+// Wire format: one TCP connection (TLS, keyed by the network key).
 // Every message is [type: u8][length: u32 big-endian][payload].
 enum Msg: UInt8 {
     case format = 1   // server -> client: one strip's place on screen and its HEVC parameter sets
@@ -41,13 +42,62 @@ struct ScreenSize: Codable, Equatable {
     var sound = true            // send the server's sound to the client; false = it keeps playing there
 }
 
-/// TLS with a pre-shared key derived from the password: encrypts the session
-/// and rejects anyone who does not know the password.
-func netParams(password: String) -> NWParameters {
+/// The network key: every Mac given the same words is in the same rdesk network and can
+/// connect to any other one in it that shares its screen.
+enum NetworkKey {
+    /// PBKDF2 rounds: slow on purpose (about 0.3 s on Apple silicon, longer on Intel), so every
+    /// guess at the words costs as much. It is done once, when the words are typed. Part of
+    /// the protocol: changing it, or the salt, makes a different network.
+    static let rounds: UInt32 = 2_000_000
+    private static let salt = Array("rdesk network key 1".utf8)
+    private static let account = "network key"
+
+    /// The 32-byte key for these words. Slow; keep it off the main thread.
+    static func derive(_ words: String) -> Data {
+        let w = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = [UInt8](repeating: 0, count: 32)
+        CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), w, w.utf8.count, salt, salt.count,
+                             CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds, &out, out.count)
+        return Data(out)
+    }
+
+    /// The key this Mac uses, kept in the login keychain (only the derived key, not the words).
+    /// RDESK_KEY in the environment (the words) overrides it, for the command-line tools.
+    static var current: Data? {
+        if let w = ProcessInfo.processInfo.environment["RDESK_KEY"], !w.isEmpty { return derive(w) }
+        guard let hex = Keychain.load(account) else { return nil }
+        return Data(hex: hex)
+    }
+
+    static func save(_ key: Data) { Keychain.save(key.hex, for: account) }
+
+    /// A short public name for a network, for telling networks apart in the list of Macs.
+    /// It reveals nothing beyond what a recorded connection attempt already would.
+    static func fingerprint(_ key: Data) -> String {
+        Data(SHA256.hash(data: Data("rdesk fingerprint".utf8) + key)).prefix(4).hex
+    }
+}
+
+extension Data {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
+    init?(hex: String) {
+        var d = Data()
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            guard let j = hex.index(i, offsetBy: 2, limitedBy: hex.endIndex), let b = UInt8(hex[i..<j], radix: 16) else { return nil }
+            d.append(b)
+            i = j
+        }
+        self = d
+    }
+}
+
+/// TLS with the network key as a pre-shared key: encrypts the session and rejects anyone
+/// who is not in the network.
+func netParams(key: Data) -> NWParameters {
     let tls = NWProtocolTLS.Options()
-    let key = Data(SHA256.hash(data: Data(("rdesk:" + password).utf8)))
     let keyData = key.withUnsafeBytes { DispatchData(bytes: $0) }
-    let identity = Data("rdesk".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
+    let identity = Data("rdesk network".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
     let sec = tls.securityProtocolOptions
     sec_protocol_options_add_pre_shared_key(sec, keyData as __DispatchData, identity as __DispatchData)
     sec_protocol_options_append_tls_ciphersuite(
@@ -83,7 +133,7 @@ final class Conn {
                 self?.onReady?()
                 self?.read()
             case .waiting(let e):
-                if case .tls = e { self?.close("wrong password") } else { print("waiting: \(e)") }
+                if case .tls = e { self?.close("not in this network (different network key)") } else { print("waiting: \(e)") }
             case .failed(let e): self?.close("\(e)")
             case .cancelled: self?.close("closed")
             default: break
@@ -192,7 +242,7 @@ func localIPs() -> [String] {
     return out
 }
 
-/// Server passwords the viewer remembers, kept in the login keychain.
+/// Secrets rdesk keeps in the login keychain.
 enum Keychain {
     private static func query(_ account: String) -> [CFString: Any] {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: "rdesk", kSecAttrAccount: account]
@@ -274,4 +324,10 @@ func hevcSample(_ data: Data, format: CMVideoFormatDescription) -> CMSampleBuffe
         sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size,
         sampleBufferOut: &sb)
     return sb
+}
+
+/// Why these words would make a poor network key, or nil if they will do.
+func keyProblem(_ words: String) -> String? {
+    words.trimmingCharacters(in: .whitespacesAndNewlines).count < 12
+        ? "Use at least 12 characters: a few words you will remember is best." : nil
 }

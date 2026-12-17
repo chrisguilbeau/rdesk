@@ -107,16 +107,16 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     private var systemAudio: AnyObject?   // while set, this Mac's sound goes to the client instead of its speakers
     private var micTap: AnyObject?     // keeps the "rdesk Microphone" device alive
     private(set) var port: UInt16 = 5999
-    private(set) var password = ""
+    private var key = Data()
     private(set) var client: String?   // address of the connected client
     var onChange: (() -> Void)?        // the client connected or disconnected, or sharing failed
     /// Called when the port cannot be used, after a few tries.
     var onFailure: ((String) -> Void)?
     private var prepared = false
 
-    func start(port: UInt16, password: String) throws {
+    func start(port: UInt16, key: Data) throws {
         self.port = port
-        self.password = password
+        self.key = key
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
             print("! Screen Recording permission is needed (System Settings > Privacy & Security). Grant it, then restart the server.")
@@ -136,11 +136,9 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         try listen(triesLeft: 5)
         q.async { self.setUpMicrophone() }
 
-        print("rdesk server listening on port \(port)")
-        // Only a person at a terminal gets the password; a log file must not hold it.
-        let shown = isatty(1) != 0 ? password : "<password>"
-        print("connect with" + (isatty(1) != 0 ? ":" : " (the password is in the rdesk menu):"))
-        for ip in localIPs() { print("  rdesk client \(ip) \(shown)" + (port == 5999 ? "" : " \(port)")) }
+        print("rdesk server listening on port \(port), network \(NetworkKey.fingerprint(key))")
+        print("connect from a Mac with the same network key:")
+        for ip in localIPs() { print("  rdesk client \(ip)" + (port == 5999 ? "" : " \(port)")) }
     }
 
     /// Stops sharing: drops the client, the listener and the virtual microphone. `start` works again after.
@@ -188,10 +186,16 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func listen(triesLeft: Int) throws {
-        let listener = try NWListener(using: netParams(password: password), on: NWEndpoint.Port(rawValue: port)!)
+        let listener = try NWListener(using: netParams(key: key), on: NWEndpoint.Port(rawValue: port)!)
         self.listener = listener
-        listener.service = NWListener.Service(name: Host.current().localizedName, type: bonjourType)
+        // The network's fingerprint goes with the name, so viewers list only the Macs in their network.
+        listener.service = NWListener.Service(name: Host.current().localizedName, type: bonjourType, domain: nil,
+                                              txtRecord: NWTXTRecord(["net": NetworkKey.fingerprint(key)]))
+        listener.serviceRegistrationUpdateHandler = { change in
+            if case .add(let e) = change { print("advertised as \(e)") }
+        }
         listener.stateUpdateHandler = { [unowned self, unowned listener] state in
+            if case .waiting(let e) = state { print("listener waiting: \(e)") }
             guard case .failed(let e) = state, self.listener === listener else { return }
             listener.cancel()
             print("cannot listen on port \(port): \(e)")

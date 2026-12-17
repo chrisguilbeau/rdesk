@@ -29,8 +29,10 @@ final class Probe {
     private var missed = 0
     private var stages: [[Double]] = []   // every frame: capture->encoded, encoded->received, decode
 
-    init(host: String, password: String, seconds: Double, flags: Set<String>) {
-        conn = Conn(NWConnection(host: NWEndpoint.Host(host), port: 5999, using: netParams(password: password)))
+    init(host: String, key: Data, seconds: Double, flags: Set<String>) {
+        let parts = host.split(separator: ":")
+        let port = NWEndpoint.Port(rawValue: parts.count == 2 ? UInt16(parts[1]) ?? 5999 : 5999)!
+        conn = Conn(NWConnection(host: NWEndpoint.Host(String(parts[0])), port: port, using: netParams(key: key)))
         self.seconds = seconds
         self.flags = flags
     }
