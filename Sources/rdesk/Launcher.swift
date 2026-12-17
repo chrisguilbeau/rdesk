@@ -287,6 +287,7 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
             self?.tellAgent(name)
             // A session is in the Dock and Cmd-Tab; the window to pick a Mac belongs to rdesk's own icon.
             NSApp.setActivationPolicy(.regular)
+            setDockIcon("Viewer", label: name.components(separatedBy: " (").first)
         }
         c.onEnd = { [weak self] reason in
             guard let self else { return }

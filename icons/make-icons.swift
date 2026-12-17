@@ -1,4 +1,5 @@
-// Draws the app icon and writes icons/rdesk.icns.
+// Draws the icons: icons/rdesk.icns for the app (a hand serving an eye), and the Dock icons
+// it switches to while running: icons/Server.icns (the hand and tray) and icons/Viewer.icns (the eye).
 //   swift icons/make-icons.swift      (run from the project folder)
 import AppKit
 
@@ -25,6 +26,34 @@ func badge() {
         symbol.draw(in: NSRect(x: 512 - s.width / 2, y: 660 - s.height / 2, width: s.width, height: s.height))
     }
     NSColor.black.setFill()
+    // ...the tray...
+    NSBezierPath(roundedRect: NSRect(x: 232, y: 436, width: 560, height: 50), xRadius: 25, yRadius: 25).fill()
+    // ...and under it the hand: palm, thumb, and the arm coming up from the corner.
+    NSBezierPath(roundedRect: NSRect(x: 400, y: 330, width: 230, height: 92), xRadius: 40, yRadius: 40).fill()
+    NSBezierPath(roundedRect: NSRect(x: 352, y: 372, width: 110, height: 50), xRadius: 25, yRadius: 25).fill()
+    let arm = NSBezierPath()
+    arm.move(to: NSPoint(x: 470, y: 350)); arm.line(to: NSPoint(x: 620, y: 380))
+    arm.line(to: NSPoint(x: 800, y: 230)); arm.line(to: NSPoint(x: 700, y: 150))
+    arm.close()
+    arm.fill()
+}
+
+func eye() {
+    let cfg = NSImage.SymbolConfiguration(pointSize: 330, weight: .bold)
+    guard let symbol = NSImage(systemSymbolName: "eye.fill", accessibilityDescription: nil)?.withSymbolConfiguration(cfg) else { return }
+    let s = symbol.size
+    symbol.draw(in: NSRect(x: 512 - s.width / 2, y: 440 - s.height / 2, width: s.width, height: s.height))
+}
+
+func serve() {
+    NSColor.black.setFill()
+    // The cover and its knob...
+    let dome = NSBezierPath()
+    dome.move(to: NSPoint(x: 322, y: 500))
+    dome.appendArc(withCenter: NSPoint(x: 512, y: 500), radius: 190, startAngle: 180, endAngle: 0, clockwise: true)
+    dome.close()
+    dome.fill()
+    NSBezierPath(ovalIn: NSRect(x: 478, y: 680, width: 68, height: 68)).fill()
     // ...the tray...
     NSBezierPath(roundedRect: NSRect(x: 232, y: 436, width: 560, height: 50), xRadius: 25, yRadius: 25).fill()
     // ...and under it the hand: palm, thumb, and the arm coming up from the corner.
@@ -94,5 +123,7 @@ func icon(_ file: String, badge: @escaping () -> Void) {
     try? FileManager.default.removeItem(atPath: set)
 }
 
-try? FileManager.default.removeItem(atPath: "icons/rdesk.png")
+for f in ["rdesk", "Server", "Viewer"] { try? FileManager.default.removeItem(atPath: "icons/\(f).png") }
 icon("rdesk", badge: badge)
+icon("Server", badge: serve)
+icon("Viewer", badge: eye)

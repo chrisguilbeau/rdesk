@@ -57,6 +57,7 @@ case "app":
     }
     term.resume()
     app.setActivationPolicy(.regular)   // in the Dock as well as the menu bar
+    setDockIcon("Server")
     withExtendedLifetime((agent, term)) { app.run() }
 case "server":
     // The password is remembered, so it stays the same from one launch to the next.
@@ -89,6 +90,7 @@ case "viewer":
     shown.setEventHandler { launcher.show() }
     shown.resume()
     app.setActivationPolicy(.accessory)   // in the Dock only while connected; see Launcher
+    setDockIcon("Viewer")
     app.run()
 case "client":
     guard args.count >= 3 else { usage() }

@@ -12,7 +12,7 @@ set -e
 cd "$(dirname "$0")"
 # Universal, so the same app runs on Apple silicon and Intel Macs.
 swift build -c release --arch arm64 --arch x86_64
-[ -e icons/rdesk.icns ] || swift icons/make-icons.swift
+[ -e icons/Viewer.icns ] || swift icons/make-icons.swift
 
 # Sign with the self-signed certificate when it exists, so the permissions granted to
 # rdesk survive rebuilds; an ad-hoc signature would lose them every time.
@@ -26,6 +26,7 @@ mkapp() {   # name, bundle id, mode, menu-bar-only, icon
     cp .build/release/rdesk "$app/Contents/MacOS/rdesk"
     mkdir -p "$app/Contents/Resources"
     cp "icons/$5.icns" "$app/Contents/Resources/AppIcon.icns"
+    cp icons/Server.icns icons/Viewer.icns "$app/Contents/Resources/"
     cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
