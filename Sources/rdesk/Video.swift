@@ -131,8 +131,11 @@ final class StripEncoder {
     }
 
     /// An encoder that works to a quality rather than a bitrate. Nil where the encoder won't
-    /// (Intel's refuses the setting).
+    /// (Intel's is far too slow at it).
     private func sharpSession(width: Int, height: Int, quality: Double) -> VTCompressionSession? {
+        #if arch(x86_64)
+        return nil   // Intel encodes to a quality in software, at hundreds of ms a strip
+        #endif
         var s: VTCompressionSession?
         VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
