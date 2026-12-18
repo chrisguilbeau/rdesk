@@ -223,6 +223,7 @@ final class Client: NSObject, NSWindowDelegate {
     private let maxWidth: Int   // widest video to ask for; 0 = the server's default
     private var capturing = false
     private var restoreFullScreen = false
+    private var heldModifiers = Set<Int>()   // modifier keys the remote Mac thinks are down
 
     var onConnected: (() -> Void)?
     /// Called once, when the session is over, with the reason.
@@ -323,7 +324,17 @@ final class Client: NSObject, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ note: Notification) { updateKeyCapture() }
-    func windowDidResignKey(_ note: Notification) { updateKeyCapture() }
+    func windowDidResignKey(_ note: Notification) {
+        releaseModifiers()
+        updateKeyCapture()
+    }
+
+    /// Focus left with keys still down (Ctrl-Option-Cmd-M, Cmd-Tab in a window...): let them go
+    /// on the remote Mac, or they stay stuck there.
+    private func releaseModifiers() {
+        for code in heldModifiers { send(InputEvent(t: "key", code: code, down: false, flags: 0)) }
+        heldModifiers.removeAll()
+    }
 
     func windowDidDeminiaturize(_ note: Notification) {
         if restoreFullScreen { setFullScreen(true) }
@@ -469,6 +480,8 @@ final class Client: NSObject, NSWindowDelegate {
                 55: .command, 54: .command, 63: .function, 57: .capsLock,
             ]
             if let m = modifiers[e.keyCode] {
+                let down = e.modifierFlags.contains(m)
+                if down { heldModifiers.insert(Int(e.keyCode)) } else { heldModifiers.remove(Int(e.keyCode)) }
                 send(InputEvent(t: "key", code: Int(e.keyCode), down: e.modifierFlags.contains(m), flags: flags))
             }
             return nil
