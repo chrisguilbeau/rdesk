@@ -8,7 +8,7 @@ The remote desktop resizes to match your screen. In full screen, shortcuts like 
 
 ## How it works
 
-It's written in Swift. ScreenCaptureKit captures the screen, VideoToolbox encodes it as HEVC, and everything goes over one TLS connection, encrypted with a key made from your network key. Sound uses Core Audio taps, so there's no audio driver to install. Resizing the desktop uses CGVirtualDisplay, a private Apple API that a macOS update could break.
+It's written in Swift. ScreenCaptureKit captures the screen, VideoToolbox encodes it as HEVC, and everything goes over QUIC, encrypted with TLS 1.3. Both Macs prove they have the same network key before anything else is sent. Most screen updates are small, so they go as QUIC datagrams and a lost one doesn't hold up the ones behind it. If a piece goes missing, the viewer asks for a fresh copy of just that strip. If QUIC can't get through, rdesk falls back to TCP with TLS. Sound uses Core Audio taps, so there's no audio driver to install. Resizing the desktop uses CGVirtualDisplay, a private Apple API that a macOS update could break.
 
 Most of the speed comes from cutting the screen into 8 strips and only encoding the ones that changed. On an M1 at 5120x2880, one strip takes about 8 ms and the whole screen takes about 36 ms. If the network falls behind, it skips to the newest frame. The Mac in front of you draws the mouse pointer itself, so the pointer doesn't lag.
 
@@ -20,7 +20,7 @@ Most of the speed comes from cutting the screen into 8 strips and only encoding 
 4. On a Mac you want to control, choose Share This Mac from the same menu. Sharing is off until you do. Allow Screen Recording and Accessibility, then quit and reopen rdesk.
 5. On the other Mac, pick it from the list. Only Macs with your network key are listed.
 
-A Mac that is sharing listens on TCP port 5999. Use it on a network you trust or over Tailscale, and don't open the port to the internet. Anyone with your network key can connect to every Mac that is sharing, so pick words that are hard to guess.
+A Mac that is sharing listens on port 5999, UDP for QUIC and TCP for the fallback. Use it on a network you trust or over Tailscale, and don't open the port to the internet. Anyone with your network key can connect to every Mac that is sharing, so pick words that are hard to guess.
 
 To build it yourself, run `./make-app.sh`. The app ends up in `build/`.
 
