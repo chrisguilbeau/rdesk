@@ -78,9 +78,12 @@ final class VirtualScreen {
 /// client, and plays back the client's mouse, keyboard and clipboard.
 final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     private let q = DispatchQueue(label: "rdesk.server")
-    /// Video budget in bits a second: modest over Wi-Fi, generous over a cable (Thunderbolt,
+    /// Video budget in bits a second for the fast encoders: modest over Wi-Fi, generous over a cable (Thunderbolt,
     /// Ethernet), where the line is never what limits the picture.
     private var bitrate = 20_000_000
+    /// The sharp encoders' quality: on Wi-Fi a little lower, as a sharp page costs more bytes.
+    private var wifi = true
+    private var quality: Double { wifi ? 0.7 : 0.85 }
     // Widest video sent; the client can ask for another. Full resolution by default: on an M1,
     // a whole-screen change encodes in about 26 ms at 5120 wide, the same as at 3840.
     private var maxWidth = Double(fullResolution)
@@ -129,6 +132,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
 
         video.send = { [link] type, data in link.get()?.sendVideo(type, data) }
         video.backlogged = { [link, unowned self] in (link.get()?.backlog ?? 0) > bitrate / 8 / 8 }
+        video.networkIdle = { [link] in (link.get()?.backlog ?? 0) < 32_000 }
 
         clip = ClipboardSync { [unowned self] text in
             q.async { self.conn?.send(.clip, Data(text.utf8)) }
@@ -329,7 +333,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.stopCapture()
                 self.sound = size.sound
                 let wireless = c.c.currentPath?.usesInterfaceType(.wifi) ?? true
-                self.bitrate = wireless ? 20_000_000 : 80_000_000
+                self.wifi = wireless
+                self.bitrate = wireless ? 20_000_000 : 300_000_000
                 print("link: \(wireless ? "Wi-Fi" : "cable"), up to \(self.bitrate / 1_000_000) Mbps")
                 self.maxWidth = size.maxWidth > 0 ? Double(size.maxWidth) : self.defaultMaxWidth
                 DispatchQueue.main.async {
@@ -405,7 +410,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                     cfg.excludesCurrentProcessAudio = true
                 }
 
-                guard video.queue.sync(execute: { video.configure(width: w, height: h, bitrate: bitrate) }) else {
+                guard video.queue.sync(execute: { video.configure(width: w, height: h, bitrate: bitrate, quality: quality, wifi: wifi) }) else {
                     conn?.close()
                     return
                 }

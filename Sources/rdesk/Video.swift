@@ -11,7 +11,13 @@ import VideoToolbox
 /// Up to `framesInFlight` frames encode at once: a frame's encode time is mostly waiting on
 /// the hardware, which can take the next one meanwhile. Each frame is sent whole and in
 /// order once all its strips are done. While the pipeline is full, only the newest captured
-/// frame waits. Everything here runs on `queue`.
+/// frame waits.
+///
+/// Where the encoder allows it (Apple silicon), each strip has two encoders: a sharp one that
+/// works to a quality and a fast one that works to a bitrate. A strip uses the sharp one for
+/// typing and other occasional changes, which cost no more there, and the fast one while it is
+/// moving; once it has been still for a moment it is sent again, sharp. Switching encoders
+/// costs one keyframe. Everything here runs on `queue`.
 final class StripEncoder {
     static let stripCount = 8
     static let framesInFlight = Int(ProcessInfo.processInfo.environment["RDESK_FRAMES_IN_FLIGHT"] ?? "") ?? 2
@@ -20,14 +26,25 @@ final class StripEncoder {
     var send: ((Msg, Data) -> Void)?
     /// True while the network is behind; frames wait instead of piling up.
     var backlogged: (() -> Bool)?
+    /// True when nothing is waiting to go out: the moment to sharpen.
+    var networkIdle: (() -> Bool)?
+
+    /// A strip that changes this many times within `motionWindow` is moving: fast encoder.
+    static let motionChanges = 4, motionWindow = 0.1
+    /// Still this long after moving: sent again, sharp.
+    static let stillBeforeSharpen = 0.3
 
     private final class Strip {
         let index: Int, y: Int, h: Int
-        let session: VTCompressionSession
+        let session: VTCompressionSession       // fast: to a bitrate
+        let sharp: VTCompressionSession?        // to a quality, where the encoder can
         let pool: CVPixelBufferPool
         var ref: CVPixelBuffer?   // the pixels last handed to the encoder
-        init(index: Int, y: Int, h: Int, session: VTCompressionSession, pool: CVPixelBufferPool) {
-            self.index = index; self.y = y; self.h = h; self.session = session; self.pool = pool
+        var isSharp = false       // which encoder the client's decoder is following
+        var changes: [Double] = []
+        var lastChange = 0.0
+        init(index: Int, y: Int, h: Int, session: VTCompressionSession, sharp: VTCompressionSession?, pool: CVPixelBufferPool) {
+            self.index = index; self.y = y; self.h = h; self.session = session; self.sharp = sharp; self.pool = pool
         }
     }
 
@@ -48,16 +65,27 @@ final class StripEncoder {
     private var forceKey = true
     private var keyStrips = Set<Int>()          // strips to send afresh next time, asked for one by one
     private var retrying = false
+    private var wifi = true
+    private lazy var sharpenTimer: DispatchSourceTimer = {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.05, repeating: 0.05)
+        t.setEventHandler { [weak self] in self?.sharpen() }
+        t.resume()
+        return t
+    }()
     private var complained = false              // an encoder error is logged once per setup
     // Logged every few seconds.
-    private var statFrames = 0, statStrips = 0, statSkipped = 0, statBytes = 0
+    private var statFrames = 0, statStrips = 0, statSkipped = 0, statBytes = 0, statSharpened = 0, statToFast = 0
     private var statPrep = 0.0, statEncode = 0.0, statWait = 0.0, statSince = CACurrentMediaTime()
 
     /// Call with `queue.sync`. Returns false if the encoders could not be created.
-    func configure(width: Int, height: Int, bitrate: Int) -> Bool {
+    /// `quality` is the sharp encoders' (0-1), or nil for none.
+    func configure(width: Int, height: Int, bitrate: Int, quality: Double?, wifi: Bool) -> Bool {
         reset()
         self.width = width
         self.height = height
+        self.wifi = wifi
+        _ = sharpenTimer
         let n = Self.stripCount
         let stripHeight = max(64, ((height + n - 1) / n + 1) & ~1)
         var y = 0
@@ -94,16 +122,42 @@ final class StripEncoder {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 36000 as CFNumber)
             let ready = VTCompressionSessionPrepareToEncodeFrames(s)
             if ready != noErr, y == 0 { print("video encoder: not ready (\(ready)) for \(width)x\(h)") }
-            strips.append(Strip(index: strips.count, y: y, h: h, session: s, pool: pool))
+            strips.append(Strip(index: strips.count, y: y, h: h, session: s,
+                                sharp: quality.flatMap { sharpSession(width: width, height: h, quality: $0) }, pool: pool))
             y += h
         }
+        if quality != nil, strips.first?.sharp == nil { print("video encoder: no sharp mode here") }
         return true
+    }
+
+    /// An encoder that works to a quality rather than a bitrate. Nil where the encoder won't
+    /// (Intel's refuses the setting).
+    private func sharpSession(width: Int, height: Int, quality: Double) -> VTCompressionSession? {
+        var s: VTCompressionSession?
+        VTCompressionSessionCreate(
+            allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        guard let s else { return nil }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 36000 as CFNumber)
+        guard VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(s) == noErr else {
+            VTCompressionSessionInvalidate(s)
+            return nil
+        }
+        return s
     }
 
     /// Call with `queue.sync`.
     func reset() {
         generation += 1
-        strips.forEach { VTCompressionSessionInvalidate($0.session) }
+        strips.forEach {
+            VTCompressionSessionInvalidate($0.session)
+            if let sharp = $0.sharp { VTCompressionSessionInvalidate(sharp) }
+        }
         strips = []
         frames = []
         pending = nil
@@ -153,7 +207,7 @@ final class StripEncoder {
 
     private func encode(_ frame: CVPixelBuffer, captured: CMTime) {
         let t0 = CACurrentMediaTime()
-        let keys = forceKey ? Set(strips.indices) : keyStrips
+        let forced = forceKey ? Set(strips.indices) : keyStrips
         forceKey = false
         keyStrips = []
         // Find the strips that changed and copy them out, all strips at once across the cores.
@@ -163,19 +217,49 @@ final class StripEncoder {
             let changed = changed, strips = strips
             DispatchQueue.concurrentPerform(iterations: strips.count) { i in
                 let s = strips[i]
-                if !keys.contains(i), let ref = s.ref, self.same(frame, ref, s) { return }
+                if !forced.contains(i), let ref = s.ref, self.same(frame, ref, s) { return }
                 changed[i] = self.copyStrip(frame, s)
             }
         }
         CVPixelBufferUnlockBaseAddress(frame, .readOnly)
         var jobs: [(Strip, CVPixelBuffer)] = []
+        var keys = forced
         for (s, copy) in zip(strips, changed) {
             guard let copy else { continue }
             s.ref = copy
             jobs.append((s, copy))
+            // Moving: over to the fast encoder, which starts with a keyframe.
+            s.changes = s.changes.filter { t0 - $0 < Self.motionWindow } + [t0]
+            s.lastChange = t0
+            if s.isSharp, s.changes.count >= Self.motionChanges {
+                s.isSharp = false
+                keys.insert(s.index)
+                statToFast += 1
+            }
         }
         guard !jobs.isEmpty else { return }
+        start(jobs, keys: keys, started: t0, captured: captured)
+    }
 
+    /// Strips that have stopped moving, sent again from the sharp encoder: on Wi-Fi one at a
+    /// time, and only while nothing else is waiting to go out.
+    private func sharpen() {
+        guard !strips.isEmpty, frames.isEmpty, pending == nil, networkIdle?() ?? true else { return }
+        let now = CACurrentMediaTime()
+        var jobs: [(Strip, CVPixelBuffer)] = []
+        for s in strips where !s.isSharp && s.sharp != nil && now - s.lastChange >= Self.stillBeforeSharpen {
+            guard let ref = s.ref else { continue }
+            s.isSharp = true
+            s.changes = []
+            jobs.append((s, ref))
+            if wifi { break }
+        }
+        guard !jobs.isEmpty else { return }
+        statSharpened += jobs.count
+        start(jobs, keys: Set(jobs.map { $0.0.index }), started: now, captured: CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
+    private func start(_ jobs: [(Strip, CVPixelBuffer)], keys: Set<Int>, started t0: Double, captured: CMTime) {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         statWait += (now - captured).seconds
         statPrep += CACurrentMediaTime() - t0
@@ -184,8 +268,9 @@ final class StripEncoder {
         let gen = generation
         for (s, pixels) in jobs {
             let props = keys.contains(s.index) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
+            let session = s.isSharp ? s.sharp ?? s.session : s.session
             let status = VTCompressionSessionEncodeFrame(
-                s.session, imageBuffer: pixels, presentationTimeStamp: now, duration: .invalid,
+                session, imageBuffer: pixels, presentationTimeStamp: now, duration: .invalid,
                 frameProperties: props, infoFlagsOut: nil
             ) { [weak self] status, _, out in
                 let encoded = CACurrentMediaTime()
@@ -198,7 +283,6 @@ final class StripEncoder {
             // Intel's encoder keeps a frame back until the next one arrives, and here the next
             // one is not sent until this one is out: ask for it now.
             if status == noErr {
-                let session = s.session
                 DispatchQueue.global(qos: .userInteractive).async {
                     VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
                 }
@@ -249,10 +333,10 @@ final class StripEncoder {
         let now = CACurrentMediaTime(), dt = now - statSince
         if dt >= 5, statFrames > 0 {
             let n = Double(statFrames)
-            print(String(format: "%dx%d: %.0f fps, %.1f of %d strips per frame, wait %.1f ms, compare+copy %.1f ms, encode %.1f ms, %.1f Mbps, %d skipped",
+            print(String(format: "%dx%d: %.0f fps, %.1f of %d strips per frame, wait %.1f ms, compare+copy %.1f ms, encode %.1f ms, %.1f Mbps, %d skipped, %d sharpened, %d to fast",
                          width, height, n / dt, Double(statStrips) / n, strips.count, statWait / n * 1000, statPrep / n * 1000,
-                         statEncode / n * 1000, Double(statBytes) * 8 / dt / 1e6, statSkipped))
-            statFrames = 0; statStrips = 0; statSkipped = 0; statBytes = 0
+                         statEncode / n * 1000, Double(statBytes) * 8 / dt / 1e6, statSkipped, statSharpened, statToFast))
+            statFrames = 0; statStrips = 0; statSkipped = 0; statBytes = 0; statSharpened = 0; statToFast = 0
             statPrep = 0; statEncode = 0; statWait = 0; statSince = now
         }
         pump()
