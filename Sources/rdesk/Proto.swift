@@ -63,15 +63,34 @@ enum NetworkKey {
         return Data(out)
     }
 
-    /// The key this Mac uses, kept in the login keychain (only the derived key, not the words).
+    /// Where the key is kept: a file only this user can read. Not the keychain, which asks again
+    /// after every rebuild of a self-signed app before letting it read its own item.
+    private static var file: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/rdesk/network-key")
+    }
+
+    /// The key this Mac uses (only the derived key, not the words).
     /// RDESK_KEY in the environment (the words) overrides it, for the command-line tools.
     static var current: Data? {
         if let w = ProcessInfo.processInfo.environment["RDESK_KEY"], !w.isEmpty { return derive(w) }
-        guard let hex = Keychain.load(account) else { return nil }
-        return Data(hex: hex)
+        if let hex = try? String(contentsOf: file, encoding: .utf8), let key = Data(hex: hex.trimmingCharacters(in: .whitespacesAndNewlines)), key.count == 32 {
+            return key
+        }
+        // Kept in the keychain by the first version with network keys: move it to the file, once.
+        if let hex = Keychain.load(account), let key = Data(hex: hex), key.count == 32 {
+            save(key)
+            Keychain.delete(account)
+            return key
+        }
+        return nil
     }
 
-    static func save(_ key: Data) { Keychain.save(key.hex, for: account) }
+    static func save(_ key: Data) {
+        let dir = file.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        FileManager.default.createFile(atPath: file.path, contents: Data(key.hex.utf8), attributes: [.posixPermissions: 0o600])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
 
     /// A short public name for a network, for telling networks apart in the list of Macs.
     /// It reveals nothing beyond what a recorded connection attempt already would.
@@ -366,6 +385,8 @@ enum Keychain {
         q[kSecValueData] = Data(password.utf8)
         SecItemAdd(q as CFDictionary, nil)
     }
+
+    static func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }
 
     static func load(_ account: String) -> String? {
         var q = query(account)

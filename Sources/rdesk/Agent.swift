@@ -111,7 +111,7 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @discardableResult @objc private func setKey() -> Bool {
         let alert = NSAlert()
         alert.messageText = "Network Key"
-        alert.informativeText = "Type the same words on each of your Macs. Any Mac with them can connect to any other that shares its screen. rdesk keeps only a key made from the words, in your keychain."
+        alert.informativeText = "Type the same words on each of your Macs. Any Mac with them can connect to any other that shares its screen. rdesk keeps only a key made from the words, in a file only you can read."
         let words = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 280, height: 24))
         words.placeholderString = "a few words, 12 characters or more"
         let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))

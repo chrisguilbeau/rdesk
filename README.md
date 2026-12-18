@@ -16,7 +16,7 @@ Most of the speed comes from cutting the screen into 8 strips and only encoding 
 
 1. Put rdesk on each Mac and open it.
 2. macOS will block it the first time because it isn't notarized. Go to System Settings > Privacy & Security and click Open Anyway.
-3. Choose Set Network Key from rdesk's menu bar icon and type a few words, the same on each Mac. rdesk turns them into a key with 2 million rounds of PBKDF2 and keeps only the key, in your keychain.
+3. Choose Set Network Key from rdesk's menu bar icon and type a few words, the same on each Mac. rdesk turns them into a key with 2 million rounds of PBKDF2 and keeps only the key, in a file only your user can read.
 4. On a Mac you want to control, choose Share This Mac from the same menu. Sharing is off until you do. Allow Screen Recording and Accessibility, then quit and reopen rdesk.
 5. On the other Mac, pick it from the list. Only Macs with your network key are listed.
 
