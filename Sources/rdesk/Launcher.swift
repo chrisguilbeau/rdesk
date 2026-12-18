@@ -9,7 +9,6 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     private let keyField = NSSecureTextField()
     private let full = NSButton(checkboxWithTitle: "Full screen, at this screen's resolution", target: nil, action: nil)
     private let mic = NSButton(checkboxWithTitle: "Use this Mac's speakers and microphone", target: nil, action: nil)
-    private let quality = NSPopUpButton()
     private let status = NSTextField(wrappingLabelWithString: "")
     private let connect = NSButton(title: "Connect", target: nil, action: nil)
     private var browser: NWBrowser?
@@ -43,14 +42,14 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
     /// Settings from when the viewer was an app of its own.
     private func importOldSettings() {
         guard defaults.object(forKey: "address") == nil, let old = UserDefaults(suiteName: "local.rdesk.viewer") else { return }
-        for key in ["address", "typed", "fullScreen", "mic", "sharp"] {
+        for key in ["address", "typed", "fullScreen", "mic"] {
             if let v = old.object(forKey: key) { defaults.set(v, forKey: key) }
         }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         importOldSettings()
-        defaults.register(defaults: ["fullScreen": true, "mic": false, "sharp": true])
+        defaults.register(defaults: ["fullScreen": true, "mic": false])
         buildMenu()
         buildWindow()
         browse()
@@ -88,9 +87,6 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         showKey()
         full.state = defaults.bool(forKey: "fullScreen") ? .on : .off
         mic.state = defaults.bool(forKey: "mic") ? .on : .off
-        quality.addItems(withTitles: ["Sharpest: full resolution, about 30 frames a second",
-                                      "Smoother: slightly soft, about 50 frames a second"])
-        quality.selectItem(at: defaults.bool(forKey: "sharp") ? 0 : 1)
         status.textColor = .secondaryLabelColor
         status.stringValue = "In full screen every key goes to the remote Mac, except\nCtrl-Option-Cmd-F (leave full screen), -M (minimize), -Q (disconnect)."
         connect.target = self
@@ -100,7 +96,6 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         let grid = NSGridView(views: [
             [NSTextField(labelWithString: "Mac:"), address],
             [NSTextField(labelWithString: "Network key:"), keyField],
-            [NSTextField(labelWithString: "Picture:"), quality],
             [NSGridCell.emptyContentView, full],
             [NSGridCell.emptyContentView, mic],
             [NSGridCell.emptyContentView, status],
@@ -296,13 +291,11 @@ final class Launcher: NSObject, NSApplicationDelegate, NSComboBoxDelegate {
         defaults.set(name, forKey: "address")
         defaults.set(full.state == .on, forKey: "fullScreen")
         defaults.set(mic.state == .on, forKey: "mic")
-        let sharp = quality.indexOfSelectedItem == 0
-        defaults.set(sharp, forKey: "sharp")
 
         status.stringValue = "Connecting to \(name)…"
         connect.isEnabled = false
         let c = Client(name: name, endpoint: endpoint, key: key, mic: mic.state == .on, fullScreen: full.state == .on,
-                       maxWidth: sharp ? 8192 : 3840)
+                       maxWidth: fullResolution)
         c.interface = interface
         c.onConnected = { [weak self] in
             if let self, found[name] == nil, !typed.contains(name) { defaults.set(typed + [name], forKey: "typed") }

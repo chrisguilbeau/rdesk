@@ -13,13 +13,12 @@ func usage() -> Never {
               share this Mac's screen (default port 5999), as "Share This Mac" in rdesk.app does
           rdesk login [on|off]
               show or set whether rdesk.app opens at login (run the rdesk inside the app)
-          rdesk client <ip> [port] [--sound] [--window] [--sharp]
+          rdesk client <ip> [port] [--sound] [--window]
               view and control a Mac running the server, full screen at this screen's resolution;
               rdesk.app does the same with a window to pick the Mac.
               --sound    play the remote Mac's sound here and send this Mac's microphone;
                          without it, sound stays on the remote Mac
               --window   show the remote display as it is, in a window
-              --sharp    full-resolution video (sharper, lower frame rate)
               In full screen all keys, system shortcuts included, go to the remote Mac, except
               Ctrl-Option-Cmd-F (toggle full screen), -M (minimize) and -Q (disconnect)
         """)
@@ -100,7 +99,7 @@ case "client":
     let port = args.count > 2 ? UInt16(args[2]) ?? 5999 : 5999
     let client = Client(name: args[1], endpoint: .hostPort(host: NWEndpoint.Host(args[1]), port: NWEndpoint.Port(rawValue: port)!),
                         key: requireKey(), mic: useMic, fullScreen: !windowed,
-                        maxWidth: CommandLine.arguments.contains("--sharp") ? 8192 : 0)
+                        maxWidth: fullResolution)
     client.onEnd = { _ in exit(0) }
     app.setActivationPolicy(.regular)
     DispatchQueue.main.async { client.start() }
@@ -141,7 +140,7 @@ case "login":
     print("open at login: \(LoginItem.enabled ? "on" : "off")")
     exit(0)
 case "probe":
-    // Diagnostic: rdesk probe <ip> [seconds] [--sharp] [--tone] [--click]
+    // Diagnostic: rdesk probe <ip> [seconds] [--tone] [--click]
     guard args.count >= 2 else { usage() }
     let probe = Probe(host: args[1], key: requireKey(), seconds: args.count > 2 ? Double(args[2]) ?? 15 : 15,
                       flags: Set(CommandLine.arguments.filter { $0.hasPrefix("--") }))

@@ -4,7 +4,6 @@ import VideoToolbox
 
 /// A headless client for measuring: it asks for a 2560x1440 Retina desktop, decodes what
 /// arrives and reports. Server-side timings also go to the server's log.
-///   --sharp   full-resolution video, as the viewer's "Sharpest" setting
 ///   --tone    send a 440 Hz tone as the microphone
 ///   --click   click the middle of the screen repeatedly and time how long the change it
 ///             causes takes to come back as a decoded frame (needs something there that
@@ -39,7 +38,7 @@ final class Probe {
 
     func start() {
         conn.onReady = { [self] in
-            let size = ScreenSize(width: 2560, height: 1440, hiDPI: true, maxWidth: flags.contains("--sharp") ? 8192 : 0,
+            let size = ScreenSize(width: 2560, height: 1440, hiDPI: true, maxWidth: fullResolution,
                                   sound: !flags.contains("--nosound"))
             conn.send(.size, try! JSONEncoder().encode(size))
             every(0.5) { [self] in

@@ -46,6 +46,10 @@ struct ScreenSize: Codable, Equatable {
 
 /// The network key: every Mac given the same words is in the same rdesk network and can
 /// connect to any other one in it that shares its screen.
+/// Widest video a viewer asks for: no limit in practice. (Servers before 0.4 sent at most 3840
+/// wide to a viewer that asked for nothing, so viewers still ask.)
+let fullResolution = 8192
+
 enum NetworkKey {
     /// PBKDF2 rounds: slow on purpose (about 0.3 s on Apple silicon, longer on Intel), so every
     /// guess at the words costs as much. It is done once, when the words are typed. Part of

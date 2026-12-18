@@ -81,13 +81,13 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Video budget in bits a second: modest over Wi-Fi, generous over a cable (Thunderbolt,
     /// Ethernet), where the line is never what limits the picture.
     private var bitrate = 20_000_000
-    // Widest video sent; the client can ask for another. Measured on an M1: 3840 wide encodes
-    // in about 19 ms (50 fps), 5120 wide in about 35 ms (30 fps).
-    private var maxWidth: Double = 3840
+    // Widest video sent; the client can ask for another. Full resolution by default: on an M1,
+    // a whole-screen change encodes in about 26 ms at 5120 wide, the same as at 3840.
+    private var maxWidth = Double(fullResolution)
     private var sound = true   // the client wants this Mac's sound (and sends its microphone)
     private var defaultMaxWidth: Double {
         let v = UserDefaults.standard.integer(forKey: "maxWidth")
-        return v > 0 ? Double(v) : 3840
+        return Double(v > 0 ? v : fullResolution)
     }
     private let cursorTimer = DispatchSource.makeTimerSource(queue: .main)
     private var lastCursor: Data?
