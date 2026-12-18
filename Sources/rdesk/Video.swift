@@ -8,10 +8,13 @@ import VideoToolbox
 /// takes about 8 ms to encode instead of about 36 ms for the whole frame, and a full-screen
 /// change costs about the same as before.
 ///
-/// One frame is in flight at a time; while it is, only the newest captured frame waits.
-/// Everything here runs on `queue`.
+/// Up to `framesInFlight` frames encode at once: a frame's encode time is mostly waiting on
+/// the hardware, which can take the next one meanwhile. Each frame is sent whole and in
+/// order once all its strips are done. While the pipeline is full, only the newest captured
+/// frame waits. Everything here runs on `queue`.
 final class StripEncoder {
     static let stripCount = 8
+    static let framesInFlight = Int(ProcessInfo.processInfo.environment["RDESK_FRAMES_IN_FLIGHT"] ?? "") ?? 2
     let queue = DispatchQueue(label: "rdesk.video")
     /// Delivers `.format` and `.video` messages, in order.
     var send: ((Msg, Data) -> Void)?
@@ -28,11 +31,18 @@ final class StripEncoder {
         }
     }
 
+    /// A frame being encoded; its messages wait here until it and every frame before it are done.
+    private final class Frame {
+        let started: Double
+        var remaining: Int
+        var messages: [(Msg, Data)] = []
+        init(started: Double, remaining: Int) { self.started = started; self.remaining = remaining }
+    }
+
     private var strips: [Strip] = []
     private var width = 0, height = 0
     private var generation = 0
-    private var inFlight = 0                    // strips of the current frame still encoding
-    private var frameStarted = 0.0
+    private var frames: [Frame] = []            // in flight, oldest first
     private var pending: (CVPixelBuffer, CMTime)?
     private var latest: (CVPixelBuffer, CMTime)?
     private var forceKey = true
@@ -95,7 +105,7 @@ final class StripEncoder {
         generation += 1
         strips.forEach { VTCompressionSessionInvalidate($0.session) }
         strips = []
-        inFlight = 0
+        frames = []
         pending = nil
         latest = nil
         forceKey = true
@@ -126,7 +136,7 @@ final class StripEncoder {
     }
 
     private func pump() {
-        guard inFlight == 0, let (pixels, time) = pending else { return }
+        guard frames.count < Self.framesInFlight, let (pixels, time) = pending else { return }
         if backlogged?() == true {
             // Try again shortly rather than dropping: this may be the last frame for a while.
             guard !retrying else { return }
@@ -169,8 +179,8 @@ final class StripEncoder {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         statWait += (now - captured).seconds
         statPrep += CACurrentMediaTime() - t0
-        frameStarted = t0
-        inFlight = jobs.count
+        let frame = Frame(started: t0, remaining: jobs.count)
+        frames.append(frame)
         let gen = generation
         for (s, pixels) in jobs {
             let props = keys.contains(s.index) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
@@ -181,7 +191,7 @@ final class StripEncoder {
                 let encoded = CACurrentMediaTime()
                 self?.queue.async {
                     if status != noErr { self?.complain("encoding", status) }
-                    self?.finished(s, gen, status == noErr ? out : nil, captured: captured.seconds, encoded: encoded)
+                    self?.finished(s, frame, gen, status == noErr ? out : nil, captured: captured.seconds, encoded: encoded)
                 }
             }
             #if arch(x86_64)
@@ -195,26 +205,23 @@ final class StripEncoder {
             }
             #endif
             if status != noErr {
-                queue.async { [self] in complain("starting a frame", status); finished(s, gen, nil, captured: captured.seconds, encoded: CACurrentMediaTime()) }
+                queue.async { [self] in complain("starting a frame", status); finished(s, frame, gen, nil, captured: captured.seconds, encoded: CACurrentMediaTime()) }
             }
         }
     }
 
-    private func finished(_ s: Strip, _ gen: Int, _ out: CMSampleBuffer?, captured: Double, encoded: Double) {
+    private func finished(_ s: Strip, _ frame: Frame, _ gen: Int, _ out: CMSampleBuffer?, captured: Double, encoded: Double) {
         guard gen == generation else { return }
-        inFlight -= 1
-        let last = inFlight == 0
         var payload = Data(count: videoHeaderSize)
         payload.withUnsafeMutableBytes {
             $0.storeBytes(of: captured, toByteOffset: 0, as: Float64.self)
             $0.storeBytes(of: encoded, toByteOffset: 8, as: Float64.self)
             $0[16] = UInt8(s.index)
-            $0[17] = last ? 1 : 0   // the client shows a frame's strips together, when the last arrives
         }
         if let out, let block = out.dataBuffer {
             let attachments = CMSampleBufferGetSampleAttachmentsArray(out, createIfNecessary: false) as? [[CFString: Any]]
             let isKey = !(attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
-            if isKey, let fd = out.formatDescription, let message = formatMessage(s, fd) { send?(.format, message) }
+            if isKey, let fd = out.formatDescription, let message = formatMessage(s, fd) { frame.messages.append((.format, message)) }
             let len = CMBlockBufferGetDataLength(block)
             payload.count = videoHeaderSize + len
             payload.withUnsafeMutableBytes {
@@ -225,14 +232,23 @@ final class StripEncoder {
         } else {
             s.ref = nil   // not sent: encode this strip again next time
         }
-        send?(.video, payload)
-        guard last else { return }
+        frame.messages.append((.video, payload))
+        frame.remaining -= 1
 
-        statFrames += 1
-        statEncode += encoded - frameStarted
+        // Send every finished frame at the head of the line, in order.
+        while let f = frames.first, f.remaining == 0 {
+            frames.removeFirst()
+            if let i = f.messages.lastIndex(where: { $0.0 == .video }) {
+                f.messages[i].1[16 + 1] = 1   // the client shows a frame's strips together, when the last arrives
+            }
+            for (type, data) in f.messages { send?(type, data) }
+            statFrames += 1
+            statEncode += encoded - f.started
+        }
+
         let now = CACurrentMediaTime(), dt = now - statSince
-        if dt >= 5 {
-            let n = Double(max(statFrames, 1))
+        if dt >= 5, statFrames > 0 {
+            let n = Double(statFrames)
             print(String(format: "%dx%d: %.0f fps, %.1f of %d strips per frame, wait %.1f ms, compare+copy %.1f ms, encode %.1f ms, %.1f Mbps, %d skipped",
                          width, height, n / dt, Double(statStrips) / n, strips.count, statWait / n * 1000, statPrep / n * 1000,
                          statEncode / n * 1000, Double(statBytes) * 8 / dt / 1e6, statSkipped))
