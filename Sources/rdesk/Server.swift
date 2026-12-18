@@ -81,9 +81,24 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Video budget in bits a second for the fast encoders: modest over Wi-Fi, generous over a cable (Thunderbolt,
     /// Ethernet), where the line is never what limits the picture.
     private var bitrate = 20_000_000
-    /// The sharp encoders' quality: on Wi-Fi a little lower, as a sharp page costs more bytes.
     private var wifi = true
-    private var quality: Double { wifi ? 0.7 : 0.85 }
+    /// The sharp encoders' quality, by budget: on a slower link a little lower, as a sharp page
+    /// costs more bytes.
+    private var quality: Double { Self.quality(for: bitrate) }
+    static func quality(for bitrate: Int) -> Double {
+        switch bitrate {
+        case ..<8_000_000: 0.6
+        case ..<40_000_000: 0.7
+        case ..<150_000_000: 0.8
+        default: 0.85
+        }
+    }
+    // Fitting the budget to the link, from the viewer's reports (viewers before 0.5 send none,
+    // and keep the starting budget).
+    private var lastReport: (bytes: UInt64, at: Double)?
+    private var slowReports = 0
+    private var budgetChanged = 0.0
+    private var ceiling = (rate: 0.0, until: 0.0)   // where the link last filled up, remembered a while
     // Widest video sent; the client can ask for another. Full resolution by default: on an M1,
     // a whole-screen change encodes in about 26 ms at 5120 wide, the same as at 3840.
     private var maxWidth = Double(fullResolution)
@@ -335,6 +350,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 let wireless = c.c.currentPath?.usesInterfaceType(.wifi) ?? true
                 self.wifi = wireless
                 self.bitrate = wireless ? 20_000_000 : 300_000_000
+                self.lastReport = nil
+                self.slowReports = 0
                 print("link: \(wireless ? "Wi-Fi" : "cable"), up to \(self.bitrate / 1_000_000) Mbps")
                 self.maxWidth = size.maxWidth > 0 ? Double(size.maxWidth) : self.defaultMaxWidth
                 DispatchQueue.main.async {
@@ -355,6 +372,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 var d = data.prefix(8)
                 d.append(float64: CACurrentMediaTime())
                 c.send(.pong, d)
+                if let r = LinkReport(data.dropFirst(8)) { self.linkReport(r) }
             case .mic:
                 guard self.sound, self.stream != nil else { return }   // not while the display is being set up
                 self.micOut?.play(data)
@@ -430,6 +448,39 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                     q.async { self.conn?.close() }
                 }
             }
+        }
+    }
+
+    /// Video held up in the network for a while: the budget drops to what is getting through.
+    /// Little held up while the budget is being used: it rises, up to 400 Mbps.
+    private func linkReport(_ r: LinkReport) {
+        let now = CACurrentMediaTime()
+        defer { lastReport = (r.bytes, now) }
+        guard let last = lastReport, now - last.at > 0.1, r.bytes >= last.bytes else { return }
+        let rate = Double(r.bytes - last.bytes) * 8 / (now - last.at)
+        slowReports = r.queueMs > 25 ? slowReports + 1 : 0
+        let budget = Double(bitrate)
+        var next = budget
+        if slowReports >= 2, now - budgetChanged > 0.5 {
+            // At most 30% a step: in a Wi-Fi stall little arrives, which says nothing of the link.
+            next = max(2e6, budget * 0.7, min(budget * 0.85, rate * 0.9))
+            if rate > 0.6 * budget { ceiling = (rate, now + 30) }   // full, not stalled
+        } else if r.queueMs < 5, rate > 0.6 * budget, now - budgetChanged > 0.5 {
+            next = min(400e6, budget * 1.15)
+            // Not straight back into the wall: stay under where the link filled up, for a while.
+            if now < ceiling.until { next = max(budget, min(next, ceiling.rate * 0.7)) }
+        }
+        guard next != budget else { return }
+        budgetChanged = now
+        let oldQuality = quality
+        bitrate = Int(next)
+        if next < budget {   // rises are routine; drops say something about the link
+            print(String(format: "link: %.0f Mbps arriving, %.0f ms held up: budget down to %.0f Mbps", rate / 1e6, r.queueMs, next / 1e6))
+        }
+        video.setBitrate(bitrate)
+        if quality != oldQuality {
+            print(String(format: "link: budget %.0f Mbps, sharp quality %.2f", next / 1e6, quality))
+            video.setQuality(quality)
         }
     }
 

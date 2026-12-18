@@ -5,6 +5,8 @@ import VideoToolbox
 /// A headless client for measuring: it asks for a 2560x1440 Retina desktop, decodes what
 /// arrives and reports. Server-side timings also go to the server's log.
 ///   --tone    send a 440 Hz tone as the microphone
+///   --reports   print each link report
+///   --noreport  send no link reports, as a viewer before 0.5 (the server keeps fixed settings)
 ///   --click   click the middle of the screen repeatedly and time how long the change it
 ///             causes takes to come back as a decoded frame (needs something there that
 ///             changes brightness when clicked)
@@ -41,9 +43,14 @@ final class Probe {
             let size = ScreenSize(width: 2560, height: 1440, hiDPI: true, maxWidth: fullResolution,
                                   sound: !flags.contains("--nosound"))
             conn.send(.size, try! JSONEncoder().encode(size))
-            every(0.5) { [self] in
+            every(0.25) { [self] in
                 var d = Data()
                 d.append(float64: CACurrentMediaTime())
+                if !flags.contains("--noreport") {   // as the viewer does
+                    let r = meter.report()
+                    if flags.contains("--reports") { print(String(format: "report: %.1f MB so far, %.1f ms held up", Double(r.bytes) / 1e6, r.queueMs)) }
+                    d.append(r.data)
+                }
                 conn.send(.ping, d)
             }
             if flags.contains("--tone") { every(0.02) { [self] in sendTone() } }
@@ -86,8 +93,11 @@ final class Probe {
         }
     }
 
+    private let meter = LinkMeter()
+
     private func receive(_ type: Msg, _ data: Data) {
         let received = CACurrentMediaTime()
+        meter.received(data.count + 5, encodedAt: type == .video && data.count >= 16 ? data.float64(at: 8) : nil)
         switch type {
         case .pong:
             let t0 = data.float64(at: 0), rtt = received - t0

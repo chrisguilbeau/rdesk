@@ -37,7 +37,7 @@ final class StripEncoder {
     private final class Strip {
         let index: Int, y: Int, h: Int
         let session: VTCompressionSession       // fast: to a bitrate
-        let sharp: VTCompressionSession?        // to a quality, where the encoder can
+        var sharp: VTCompressionSession?        // to a quality, where the encoder can
         let pool: CVPixelBufferPool
         var ref: CVPixelBuffer?   // the pixels last handed to the encoder
         var isSharp = false       // which encoder the client's decoder is following
@@ -128,6 +128,33 @@ final class StripEncoder {
         }
         if quality != nil, strips.first?.sharp == nil { print("video encoder: no sharp mode here") }
         return true
+    }
+
+    /// A new budget for the fast encoders, which they follow from their next frame.
+    func setBitrate(_ bitrate: Int) {
+        queue.async { [self] in
+            for s in strips {
+                VTSessionSetProperty(s.session, key: kVTCompressionPropertyKey_AverageBitRate, value: (bitrate * 5 / 4 / strips.count) as CFNumber)
+            }
+        }
+    }
+
+    /// A new quality for the sharp encoders. An encoder can't change its quality, so each
+    /// strip gets a new one; strips that were sharp go back through the fast encoder, and
+    /// are sharpened again once still.
+    func setQuality(_ quality: Double) {
+        queue.async { [self] in
+            for s in strips {
+                guard let old = s.sharp else { continue }
+                VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)   // nothing left hanging
+                VTCompressionSessionInvalidate(old)
+                s.sharp = sharpSession(width: width, height: s.h, quality: quality)
+                if s.isSharp {
+                    s.isSharp = false
+                    keyStrips.insert(s.index)
+                }
+            }
+        }
     }
 
     /// An encoder that works to a quality rather than a bitrate. Nil where the encoder won't

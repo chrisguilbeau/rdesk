@@ -222,6 +222,8 @@ final class Client: NSObject, NSWindowDelegate {
     private var ended = false
     private let maxWidth: Int   // widest video to ask for; 0 = the server's default
     private var capturing = false
+    private let meter = LinkMeter()
+    private var reportTimer: Timer?
     private var restoreFullScreen = false
     private var heldModifiers = Set<Int>()   // modifier keys the remote Mac thinks are down
 
@@ -279,6 +281,14 @@ final class Client: NSObject, NSWindowDelegate {
             .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel,
             .keyDown, .keyUp, .flagsChanged,
         ]
+        // Tell the server how the link is coping, so it can fit the video to it.
+        reportTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self, let conn = self.conn else { return }
+            var d = Data()
+            d.append(float64: CACurrentMediaTime())
+            d.append(self.meter.report().data)
+            conn.send(.ping, d)
+        }
         monitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] e in
             guard let self else { return e }
             return self.handle(e)
@@ -301,6 +311,8 @@ final class Client: NSObject, NSWindowDelegate {
         conn?.onClose = nil
         conn?.close()
         conn = nil
+        reportTimer?.invalidate()
+        reportTimer = nil
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         clip = nil
@@ -370,6 +382,8 @@ final class Client: NSObject, NSWindowDelegate {
     // MARK: Incoming
 
     private func receive(_ type: Msg, _ data: Data) {
+        meter.received(data.count + 5, encodedAt: type == .video && data.count >= 16
+            ? data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: Float64.self) } : nil)
         switch type {
         case .format: setFormat(data)
         case .video: showFrame(data)

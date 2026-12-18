@@ -16,7 +16,7 @@ enum Msg: UInt8 {
     case keyReq = 6   // client -> server: please send a keyframe; payload empty (all strips) or one strip's index
     case mic = 7      // client -> server: microphone, 48 kHz mono Int16 PCM
     case cursor = 9   // server -> client: cursor shape: hot spot x, y and size w, h (Float32, points), then PNG
-    case ping = 10    // client -> server: client time (Float64)
+    case ping = 10    // client -> server: client time (Float64), then optionally a LinkReport
     case pong = 11    // server -> client: that client time, then the server's time (Float64)
     case size = 8     // client -> server, first message: JSON ScreenSize the desktop should take
     case sequenced = 12   // server -> client, QUIC only: a numbered .format or .video message, as in Quic.swift
@@ -37,6 +37,56 @@ struct InputEvent: Codable {
 let bonjourType = "_rdesk._tcp"
 
 /// The client's screen. width 0 means "share your display as it is".
+/// What a viewer measured of the link since its last report, sent after a ping's time.
+/// Older servers read only the time.
+struct LinkReport {
+    static let size = 12
+    var bytes: UInt64        // received in all, so far
+    var queueMs: Float32     // the least any video was held up in the network lately, in ms: a standing queue
+    var data: Data {
+        var d = Data()
+        withUnsafeBytes(of: bytes.bigEndian) { d.append(contentsOf: $0) }
+        withUnsafeBytes(of: queueMs.bitPattern.bigEndian) { d.append(contentsOf: $0) }
+        return d
+    }
+    init(bytes: UInt64, queueMs: Float32) { self.bytes = bytes; self.queueMs = queueMs }
+    init?(_ d: Data) {
+        guard d.count >= Self.size else { return nil }
+        let b = [UInt8](d.prefix(Self.size))
+        bytes = b[0..<8].reduce(0) { $0 << 8 | UInt64($1) }
+        queueMs = Float32(bitPattern: b[8..<12].reduce(0) { $0 << 8 | UInt32($1) })
+        guard queueMs.isFinite else { return nil }
+    }
+}
+
+/// Measures, on the viewer, how late video arrives compared with the quickest it has come:
+/// the excess is time spent queued in the network. A frame's strips go out together, so the
+/// last of them always waits a little; what counts is the least wait in an interval, which
+/// only grows when a queue stands in the network. The two Macs' clocks need not agree, only
+/// tick at the same rate. Not thread-safe: call from one queue.
+final class LinkMeter {
+    private(set) var bytes: UInt64 = 0
+    private var best = [Double](repeating: .infinity, count: 2)   // quickest, this and the last 5 s
+    private var bucketStart = 0.0
+    private var least = Double.infinity
+
+    func received(_ n: Int, encodedAt sent: Double?) {
+        bytes += UInt64(n)
+        guard let sent, sent.isFinite else { return }
+        let now = CACurrentMediaTime()
+        if now - bucketStart > 5 { best = [.infinity, best[0]]; bucketStart = now }
+        let transit = now - sent
+        best[0] = min(best[0], transit)
+        least = min(least, transit - min(best[0], best[1]))
+    }
+
+    /// The report for now; starts a new interval.
+    func report() -> LinkReport {
+        defer { least = .infinity }
+        return LinkReport(bytes: bytes, queueMs: least.isFinite ? Float32(least * 1000) : 0)
+    }
+}
+
 struct ScreenSize: Codable, Equatable {
     var width = 0, height = 0   // points
     var hiDPI = false           // 2 pixels per point
