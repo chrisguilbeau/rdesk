@@ -239,9 +239,7 @@ final class Client: NSObject, NSWindowDelegate {
 
     /// Connects; the window appears once the server has accepted the network key.
     func start() {
-        let params = netParams(key: key)
-        params.requiredInterface = interface
-        let c = Conn(NWConnection(to: endpoint, using: params))
+        let c = Conn(to: endpoint, key: key, interface: interface)
         c.onReady = { [weak self] in self?.connected() }
         c.onMessage = { [weak self] type, data in self?.receive(type, data) }
         c.onClose = { [weak self] reason in self?.end(reason) }
@@ -253,7 +251,7 @@ final class Client: NSObject, NSWindowDelegate {
     }
 
     private func connected() {
-        print("connected to \(name)")
+        print("connected to \(name) over \(conn?.transport ?? "?")")
         window = KeyWindow(contentRect: view.frame, styleMask: windowedStyle, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.delegate = self

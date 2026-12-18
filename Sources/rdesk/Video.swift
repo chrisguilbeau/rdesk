@@ -36,6 +36,7 @@ final class StripEncoder {
     private var pending: (CVPixelBuffer, CMTime)?
     private var latest: (CVPixelBuffer, CMTime)?
     private var forceKey = true
+    private var keyStrips = Set<Int>()          // strips to send afresh next time, asked for one by one
     private var retrying = false
     private var complained = false              // an encoder error is logged once per setup
     // Logged every few seconds.
@@ -115,10 +116,10 @@ final class StripEncoder {
         pump()
     }
 
-    /// Sends the whole screen again, even if nothing on it changes.
-    func requestKeyframe() {
+    /// Sends the whole screen again (or one strip of it), even if nothing on it changes.
+    func requestKeyframe(strip: Int? = nil) {
         queue.async { [self] in
-            forceKey = true
+            if let strip { keyStrips.insert(strip) } else { forceKey = true }
             if pending == nil { pending = latest }
             pump()
         }
@@ -142,8 +143,9 @@ final class StripEncoder {
 
     private func encode(_ frame: CVPixelBuffer, captured: CMTime) {
         let t0 = CACurrentMediaTime()
-        let key = forceKey
+        let keys = forceKey ? Set(strips.indices) : keyStrips
         forceKey = false
+        keyStrips = []
         // Find the strips that changed and copy them out, all strips at once across the cores.
         var changed = [CVPixelBuffer?](repeating: nil, count: strips.count)
         CVPixelBufferLockBaseAddress(frame, .readOnly)
@@ -151,7 +153,7 @@ final class StripEncoder {
             let changed = changed, strips = strips
             DispatchQueue.concurrentPerform(iterations: strips.count) { i in
                 let s = strips[i]
-                if !key, let ref = s.ref, self.same(frame, ref, s) { return }
+                if !keys.contains(i), let ref = s.ref, self.same(frame, ref, s) { return }
                 changed[i] = self.copyStrip(frame, s)
             }
         }
@@ -170,8 +172,8 @@ final class StripEncoder {
         frameStarted = t0
         inFlight = jobs.count
         let gen = generation
-        let props = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
         for (s, pixels) in jobs {
+            let props = keys.contains(s.index) ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
             let status = VTCompressionSessionEncodeFrame(
                 s.session, imageBuffer: pixels, presentationTimeStamp: now, duration: .invalid,
                 frameProperties: props, infoFlagsOut: nil

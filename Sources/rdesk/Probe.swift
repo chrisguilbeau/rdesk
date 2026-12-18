@@ -32,7 +32,7 @@ final class Probe {
     init(host: String, key: Data, seconds: Double, flags: Set<String>) {
         let parts = host.split(separator: ":")
         let port = NWEndpoint.Port(rawValue: parts.count == 2 ? UInt16(parts[1]) ?? 5999 : 5999)!
-        conn = Conn(NWConnection(host: NWEndpoint.Host(String(parts[0])), port: port, using: netParams(key: key)))
+        conn = Conn(to: .hostPort(host: NWEndpoint.Host(String(parts[0])), port: port), key: key, quic: !flags.contains("--tcp"))
         self.seconds = seconds
         self.flags = flags
     }
@@ -158,6 +158,7 @@ final class Probe {
         print(String(format: "%d frames, %.0f fps, %.1f strips per frame, %.1f Mbps, %.1f s of audio, ping %.1f ms, %d failed decodes",
                      frames, Double(frames) / dt, Double(strips) / Double(max(frames, 1)), Double(bytes) * 8 / dt / 1e6,
                      Double(audioBytes) / 192000, bestRTT * 1000, badDecodes))
+        print("over \(conn.transport), \(conn.videoLost) video updates lost")
         if flags.contains("--verify") { print("test pattern: \(wrongLuma) strips with the wrong brightness") }
         func line(_ name: String, _ rows: [[Double]], _ labels: [String]) {
             guard !rows.isEmpty else { return }

@@ -97,6 +97,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     private let virtualScreen = VirtualScreen()
     private var target: CGDirectDisplayID?   // display to share; nil = main
     private var listener: NWListener?
+    private var quicListener: NWListener?
     private var conn: Conn?
     private var stream: SCStream?
     private var starting = false
@@ -126,7 +127,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             print("! Accessibility permission is needed for mouse and keyboard control. Grant it, then restart the server.")
         }
 
-        video.send = { [link] type, data in link.get()?.send(type, data) }
+        video.send = { [link] type, data in link.get()?.sendVideo(type, data) }
         video.backlogged = { [link, unowned self] in (link.get()?.backlog ?? 0) > bitrate / 8 / 8 }
 
         clip = ClipboardSync { [unowned self] text in
@@ -147,6 +148,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
             conn?.close()
             listener?.cancel()
             listener = nil
+            quicListener?.cancel()
+            quicListener = nil
             micTap = nil
             micOut = nil
         }
@@ -213,20 +216,70 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         listener.newConnectionHandler = { [unowned self] nc in
             let c = Conn(nc)
             c.onReady = { [unowned self] in self.adopt(c) }
-            c.onClose = { [unowned self] reason in
-                guard self.conn === c else { return }   // also drops failed handshakes
-                print("client disconnected (\(reason))")
-                self.conn = nil
-                self.link.set(nil)
-                self.keepAwake(false)
-                self.client = nil
-                self.onChange?()
-                self.stopCapture()
-                DispatchQueue.main.async { self.virtualScreen.stop() }
-            }
+            watch(c)
             c.start(queue: q)
         }
         listener.start(queue: q)
+        // RDESK_NO_QUIC=1: TCP only, as an older rdesk (for testing the viewer's fallback).
+        if quicListener == nil, ProcessInfo.processInfo.environment["RDESK_NO_QUIC"] == nil { listenQuic() }
+    }
+
+    /// When a viewer's connection ends: if it was the one in use, stop sharing to it.
+    private func watch(_ c: Conn) {
+        c.onClose = { [unowned self] reason in
+            guard self.conn === c else { return }   // also drops failed handshakes
+            print("client disconnected (\(reason))")
+            self.conn = nil
+            self.link.set(nil)
+            self.keepAwake(false)
+            self.client = nil
+            self.onChange?()
+            self.stopCapture()
+            DispatchQueue.main.async { self.virtualScreen.stop() }
+        }
+    }
+
+    /// QUIC on the same port number (UDP). Without it, viewers fall back to TCP.
+    private func listenQuic() {
+        guard let params = Quic.parameters(key: key), let flowOptions = Quic.options(key: key, datagram: true),
+              let l = try? NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!) else {
+            print("QUIC: cannot listen; viewers will use TCP")
+            return
+        }
+        quicListener = l
+        l.stateUpdateHandler = { state in
+            if case .failed(let e) = state { print("QUIC: \(e); viewers will use TCP") }
+        }
+        l.newConnectionGroupHandler = { [unowned self] g in
+            var conn: Conn?
+            g.setReceiveHandler { _, _, _ in }
+            g.newConnectionHandler = { [unowned self] stream in
+                guard conn == nil else { return stream.cancel() }   // one stream per viewer
+                let c = Conn(stream: stream, group: g)
+                conn = c
+                c.onReady = { [unowned self] in
+                    if let flow = NWConnection(from: g, using: flowOptions) {
+                        flow.stateUpdateHandler = { [weak c] state in
+                            guard case .ready = state else { return }
+                            let size = (flow.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata)?.usableDatagramFrameSize ?? 1100
+                            c?.attachDatagrams(flow, size: Int(size))
+                        }
+                        flow.start(queue: q)
+                    }
+                    self.adopt(c)
+                }
+                self.watch(c)
+                c.start(queue: q)
+            }
+            g.stateUpdateHandler = { state in
+                switch state {
+                case .failed, .cancelled: conn?.close()
+                default: break
+                }
+            }
+            g.start(queue: q)
+        }
+        l.start(queue: q)
     }
 
     /// Removes what would otherwise outlive the process (the virtual microphone device).
@@ -261,7 +314,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         conn = c
         link.set(c)
         keepAwake(true)
-        print("client connected: \(c.c.endpoint)")
+        print("client connected: \(c.c.endpoint) over \(c.transport)")
         client = "\(c.c.endpoint)".split(separator: ":").first.map(String.init) ?? "client"
         onChange?()
         DispatchQueue.main.async { self.lastCursor = nil }
@@ -292,7 +345,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                     }
                 }
             case .keyReq:
-                self.video.requestKeyframe()
+                self.video.requestKeyframe(strip: data.first.map(Int.init))
             case .ping:
                 var d = data.prefix(8)
                 d.append(float64: CACurrentMediaTime())

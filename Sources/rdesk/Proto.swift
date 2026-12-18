@@ -4,20 +4,22 @@ import CommonCrypto
 import CryptoKit
 import Network
 
-// Wire format: one TCP connection (TLS, keyed by the network key).
-// Every message is [type: u8][length: u32 big-endian][payload].
+// Wire format: one QUIC stream (see Quic.swift), or one TCP connection with TLS, both keyed by
+// the network key. Every message is [type: u8][length: u32 big-endian][payload].
+// Over QUIC, small video updates go in datagrams instead.
 enum Msg: UInt8 {
     case format = 1   // server -> client: one strip's place on screen and its HEVC parameter sets
     case video = 2    // server -> client: capture and encoded times (Float64, server clock), strip, flags, HEVC data
     case audio = 3    // server -> client: 48 kHz stereo Int16 interleaved PCM
     case clip = 4     // both ways: clipboard text, UTF-8
     case input = 5    // client -> server: JSON InputEvent
-    case keyReq = 6   // client -> server: please send a keyframe
+    case keyReq = 6   // client -> server: please send a keyframe; payload empty (all strips) or one strip's index
     case mic = 7      // client -> server: microphone, 48 kHz mono Int16 PCM
     case cursor = 9   // server -> client: cursor shape: hot spot x, y and size w, h (Float32, points), then PNG
     case ping = 10    // client -> server: client time (Float64)
     case pong = 11    // server -> client: that client time, then the server's time (Float64)
     case size = 8     // client -> server, first message: JSON ScreenSize the desktop should take
+    case sequenced = 12   // server -> client, QUIC only: a numbered .format or .video message, as in Quic.swift
 }
 
 struct InputEvent: Codable {
@@ -111,22 +113,59 @@ func netParams(key: Data) -> NWParameters {
     return params
 }
 
-/// A framed message connection.
+/// A framed message connection, over QUIC or TCP.
 final class Conn {
-    let c: NWConnection
+    private(set) var c: NWConnection
     var onReady: (() -> Void)?
     var onMessage: ((Msg, Data) -> Void)?
     var onClose: ((String) -> Void)?
     private let lock = NSLock()
     private var pending = 0
     private var closed = false
+    /// QUIC only: the connection the stream belongs to, and video by datagram each way.
+    private var group: NWConnectionGroup?
+    private var sender: DatagramSender?
+    private var reassembly: Reassembly?
+    private var ticker: DispatchSourceTimer?
+    /// Where to dial, for a connection this side opens.
+    private var dial: (endpoint: NWEndpoint, key: Data, interface: NWInterface?, quic: Bool)?
+    /// "QUIC" or "TCP".
+    private(set) var transport = "TCP"
 
+    /// A connection the listener accepted over TCP.
     init(_ c: NWConnection) { self.c = c }
 
+    /// One the QUIC listener accepted: a stream of `group`.
+    init(stream: NWConnection, group: NWConnectionGroup) {
+        c = stream
+        self.group = group
+        transport = "QUIC"
+    }
+
+    /// One to open: QUIC if it comes up quickly, else TCP (an older rdesk, or UDP blocked).
+    init(to endpoint: NWEndpoint, key: Data, interface: NWInterface? = nil, quic: Bool = true) {
+        let params = netParams(key: key)
+        params.requiredInterface = interface
+        c = NWConnection(to: endpoint, using: params)
+        dial = (endpoint, key, interface, quic)
+    }
+
     /// Bytes handed to the network but not yet sent.
-    var backlog: Int { lock.lock(); defer { lock.unlock() }; return pending }
+    var backlog: Int {
+        lock.lock(); defer { lock.unlock() }
+        return pending + (sender?.backlog ?? 0)
+    }
 
     func start(queue: DispatchQueue) {
+        if let dial, dial.quic, let params = Quic.parameters(key: dial.key) {
+            params.requiredInterface = dial.interface
+            startQuic(params, queue: queue)
+        } else {
+            startStream(queue: queue)
+        }
+    }
+
+    private func startStream(queue: DispatchQueue) {
         c.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -136,11 +175,74 @@ final class Conn {
                 if case .tls = e { self?.close("not in this network (different network key)") } else { print("waiting: \(e)") }
             case .failed(let e): self?.close("\(e)")
             case .cancelled: self?.close("closed")
+            case .preparing, .setup: break
             default: break
             }
         }
         c.start(queue: queue)
     }
+
+    /// Server side, once the QUIC connection is up: video goes out through its datagram flow.
+    func attachDatagrams(_ flow: NWConnection, size: Int) {
+        sender = DatagramSender(flow: flow, size: size)
+    }
+
+    /// Sends a video message (.format or .video): by datagram over QUIC, else like any other.
+    func sendVideo(_ type: Msg, _ payload: Data) {
+        if let sender { sender.send(type, payload) { send($0, $1) } } else { send(type, payload) }
+    }
+
+    private func startQuic(_ params: NWParameters, queue: DispatchQueue) {
+        guard let dial, let options = Quic.options(key: dial.key, datagram: false),
+              let flowOptions = Quic.options(key: dial.key, datagram: true) else { return startStream(queue: queue) }
+        let g = NWConnectionGroup(with: NWMultiplexGroup(to: dial.endpoint), using: params)
+        group = g
+        var settled = false
+        let fallBack = { [weak self] (why: String) in
+            guard let self, !settled, !self.closed else { return }
+            settled = true
+            print("QUIC: \(why); using TCP")
+            g.cancel()
+            self.group = nil
+            self.startStream(queue: queue)
+        }
+        let r = Reassembly(deliver: { [weak self] type, data in self?.onMessage?(type, data) },
+                           ask: { [weak self] strip in self?.send(.keyReq, Data([UInt8(strip)])) })
+        reassembly = r
+        g.setReceiveHandler { _, d, _ in if let d { r.datagram(d) } }
+        g.newConnectionHandler = { $0.cancel() }   // the server opens nothing
+        g.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                guard !settled else { return }
+                settled = true
+                transport = "QUIC"
+                // The datagram flow, then the stream for everything else.
+                NWConnection(from: g, using: flowOptions)?.start(queue: queue)
+                guard let stream = NWConnection(from: g, using: options) else { return close("no QUIC stream") }
+                c = stream
+                let t = DispatchSource.makeTimerSource(queue: queue)
+                t.schedule(deadline: .now() + 0.02, repeating: 0.02)
+                t.setEventHandler { r.tick() }
+                t.resume()
+                ticker = t
+                startStream(queue: queue)
+            case .waiting(let e):
+                if case .tls = e, !settled { settled = true; g.cancel(); close("not in this network (different network key)") }
+            case .failed(let e):
+                if !settled { fallBack("\(e)") } else if transport == "QUIC" { close("\(e)") }
+            case .cancelled:
+                if transport == "QUIC" { close("closed") }
+            default: break
+            }
+        }
+        g.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 2) { fallBack("no answer") }
+    }
+
+    /// Video updates lost in transit, over QUIC.
+    var videoLost: Int { reassembly?.lost ?? 0 }
 
     func send(_ type: Msg, _ payload: Data) {
         var d = Data(capacity: payload.count + 5)
@@ -167,6 +269,14 @@ final class Conn {
                 self.onMessage?(type, Data())
                 return self.read()
             }
+            if type == .sequenced, let r = self.reassembly {
+                return self.c.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] d, _, _, err in
+                    guard let self else { return }
+                    guard let d, d.count == len else { return self.close(err.map { "\($0)" } ?? "closed by peer") }
+                    r.whole(d)
+                    self.read()
+                }
+            }
             self.c.receive(minimumIncompleteLength: len, maximumLength: len) { [weak self] d, _, _, err in
                 guard let self else { return }
                 guard let d, d.count == len else {
@@ -185,6 +295,8 @@ final class Conn {
         lock.unlock()
         if was { return }
         c.cancel()
+        group?.cancel()
+        ticker?.cancel()
         let h = onClose
         onReady = nil; onMessage = nil; onClose = nil
         h?(reason)
