@@ -74,6 +74,9 @@ enum Quic {
         guard let (identity, publicKey) = identity(for: key) else { return nil }
         let o = NWProtocolQUIC.Options(alpn: [alpn])
         o.idleTimeout = 15_000
+        // Packets that fit a 1280-byte MTU (Tailscale, IPv6 minimum): QUIC here
+        // never shrinks them after drops, so a session across a tunnel stalls.
+        o.maxUDPPayloadSize = 1232
         o.isDatagram = datagram
         o.maxDatagramFrameSize = 65535
         let sec = o.securityProtocolOptions
