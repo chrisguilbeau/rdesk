@@ -21,6 +21,8 @@ func usage() -> Never {
               --window   show the remote display as it is, in a window
               In full screen all keys, system shortcuts included, go to the remote Mac, except
               Ctrl-Option-Cmd-F (toggle full screen), -M (minimize) and -Q (disconnect)
+          rdesk check
+              time this Mac's video encoder and decoder, which decide sharp mode and 4:4:4 colour
         """)
     exit(1)
 }
@@ -138,6 +140,10 @@ case "login":
         }
     }
     print("open at login: \(LoginItem.enabled ? "on" : "off")")
+    exit(0)
+case "check":
+    print(VideoChecks.encoder.summary)
+    print("decodes 4:4:4 in hardware: \(VideoChecks.decodes444 ? "yes" : "no")")
     exit(0)
 case "probe":
     // Diagnostic: rdesk probe <ip> [seconds] [--tone] [--click]

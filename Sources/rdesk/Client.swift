@@ -238,6 +238,8 @@ final class Client: NSObject, NSWindowDelegate {
         self.maxWidth = maxWidth
         self.name = name; self.endpoint = endpoint; self.key = key
         self.fullScreen = fullScreen; useMic = mic
+        super.init()
+        DispatchQueue.global().async { _ = VideoChecks.decodes444 }   // ready by the time it's asked
     }
 
     /// Connects; the window appears once the server has accepted the network key.
@@ -271,6 +273,7 @@ final class Client: NSObject, NSWindowDelegate {
                               hiDPI: screen.backingScaleFactor >= 2, maxWidth: maxWidth, sound: useMic)
             setFullScreen(true)
         }
+        size.full444 = VideoChecks.decodes444
         if let d = try? JSONEncoder().encode(size) { conn?.send(.size, d) }
 
         clip = ClipboardSync { [weak self] text in self?.conn?.send(.clip, Data(text.utf8)) }

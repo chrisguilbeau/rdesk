@@ -66,6 +66,10 @@ final class StripEncoder {
     private var keyStrips = Set<Int>()          // strips to send afresh next time, asked for one by one
     private var retrying = false
     private var wifi = true
+    private var format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    private var planes: [(bytes: Int, shift: Int)] = []
+    private var bitrate = 0
+    private var quality: Double?
     private lazy var sharpenTimer: DispatchSourceTimer = {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.05, repeating: 0.05)
@@ -79,12 +83,18 @@ final class StripEncoder {
     private var statPrep = 0.0, statEncode = 0.0, statWait = 0.0, statSince = CACurrentMediaTime()
 
     /// Call with `queue.sync`. Returns false if the encoders could not be created.
+    /// `format` is the captured frames' pixel format, 4:2:0 or 4:4:4 (8-bit, video range).
     /// `quality` is the sharp encoders' (0-1), or nil for none.
-    func configure(width: Int, height: Int, bitrate: Int, quality: Double?, wifi: Bool) -> Bool {
+    func configure(width: Int, height: Int, format: OSType, bitrate: Int, quality: Double?, wifi: Bool) -> Bool {
         reset()
         self.width = width
         self.height = height
+        self.format = format
+        self.bitrate = bitrate
+        self.quality = quality
         self.wifi = wifi
+        // Bytes of each row compared and copied, and rows per pixel row (as a shift), per plane.
+        planes = format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ? [(width, 0), (width * 2, 0)] : [(width, 0), (width, 1)]
         _ = sharpenTimer
         let n = Self.stripCount
         let stripHeight = max(64, ((height + n - 1) / n + 1) & ~1)
@@ -92,47 +102,72 @@ final class StripEncoder {
         while y < height {
             var h = min(stripHeight, height - y)
             if height - y - h < 64 { h = height - y }   // no sliver at the bottom
-            var s: VTCompressionSession?
-            let made = VTCompressionSessionCreate(
-                allocator: nil, width: Int32(width), height: Int32(h), codecType: kCMVideoCodecType_HEVC,
-                encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil,
-                outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+            // Each strip keeps to its own budget, so the total stays near `bitrate` (a little
+            // over when the whole screen is moving).
+            let s = Self.makeSession(width: width, height: h, format: format, bitrate: bitrate * 5 / 4 / n, quality: nil)
             var pool: CVPixelBufferPool?
             CVPixelBufferPoolCreate(nil, nil, [
-                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferPixelFormatTypeKey: format,
                 kCVPixelBufferWidthKey: width, kCVPixelBufferHeightKey: h,
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
             ] as CFDictionary, &pool)
             guard let s, let pool else {
-                print("could not create the video encoder (\(made)) for \(width)x\(h)")
+                print("could not create the video encoder for \(width)x\(h)")
                 reset()
                 return false
             }
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-            #if arch(x86_64)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
-            #endif
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-            // Each strip keeps to its own budget, so the total stays near `bitrate` (a little
-            // over when the whole screen is moving).
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: (bitrate * 5 / 4 / n) as CFNumber)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: 60 as CFNumber)
-            // TCP never loses frames, so keyframes are only needed on connect or on request.
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 36000 as CFNumber)
-            let ready = VTCompressionSessionPrepareToEncodeFrames(s)
-            if ready != noErr, y == 0 { print("video encoder: not ready (\(ready)) for \(width)x\(h)") }
-            strips.append(Strip(index: strips.count, y: y, h: h, session: s,
-                                sharp: quality.flatMap { sharpSession(width: width, height: h, quality: $0) }, pool: pool))
+            strips.append(Strip(index: strips.count, y: y, h: h, session: s, sharp: sharpSession(height: h), pool: pool))
             y += h
         }
         if quality != nil, strips.first?.sharp == nil { print("video encoder: no sharp mode here") }
         return true
     }
 
+    /// An encoder for one strip: fast, to a bitrate, or sharp, to a quality.
+    static func makeSession(width: Int, height: Int, format: OSType, bitrate: Int, quality: Double?) -> VTCompressionSession? {
+        // Fast 4:2:0 takes any encoder; the rest are too slow in software.
+        let hardware = quality != nil || format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        var s: VTCompressionSession?
+        let made = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: hardware ? [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary : nil,
+            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        guard let s else {
+            if quality == nil { print("video encoder: could not create one (\(made)) for \(width)x\(height)") }
+            return nil
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        #if arch(x86_64)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+        #endif
+        // 4:4:4 picks its own profile (Main 4:4:4, "RExt").
+        if format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        }
+        // Keyframes are only needed on connect, on request, and on switching encoders.
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 36000 as CFNumber)
+        var ok = true
+        if let quality {
+            // An encoder can't change its quality later: it accepts the new value and ignores it.
+            ok = VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber) == noErr
+        } else {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: 60 as CFNumber)
+        }
+        let ready = VTCompressionSessionPrepareToEncodeFrames(s)
+        guard ok, ready == noErr || quality == nil else {
+            VTCompressionSessionInvalidate(s)
+            return nil
+        }
+        if ready != noErr { print("video encoder: not ready (\(ready)) for \(width)x\(height)") }
+        return s
+    }
+
     /// A new budget for the fast encoders, which they follow from their next frame.
     func setBitrate(_ bitrate: Int) {
         queue.async { [self] in
+            self.bitrate = bitrate
             for s in strips {
                 VTSessionSetProperty(s.session, key: kVTCompressionPropertyKey_AverageBitRate, value: (bitrate * 5 / 4 / strips.count) as CFNumber)
             }
@@ -144,11 +179,12 @@ final class StripEncoder {
     /// are sharpened again once still.
     func setQuality(_ quality: Double) {
         queue.async { [self] in
+            self.quality = quality
             for s in strips {
                 guard let old = s.sharp else { continue }
                 VTCompressionSessionCompleteFrames(old, untilPresentationTimeStamp: .invalid)   // nothing left hanging
                 VTCompressionSessionInvalidate(old)
-                s.sharp = sharpSession(width: width, height: s.h, quality: quality)
+                s.sharp = sharpSession(height: s.h)
                 if s.isSharp {
                     s.isSharp = false
                     keyStrips.insert(s.index)
@@ -157,28 +193,10 @@ final class StripEncoder {
         }
     }
 
-    /// An encoder that works to a quality rather than a bitrate. Nil where the encoder won't
-    /// (Intel's is far too slow at it).
-    private func sharpSession(width: Int, height: Int, quality: Double) -> VTCompressionSession? {
-        #if arch(x86_64)
-        return nil   // Intel encodes to a quality in software, at hundreds of ms a strip
-        #endif
-        var s: VTCompressionSession?
-        VTCompressionSessionCreate(
-            allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
-            encoderSpecification: [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary,
-            imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
-        guard let s else { return nil }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 36000 as CFNumber)
-        guard VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: quality as CFNumber) == noErr,
-              VTCompressionSessionPrepareToEncodeFrames(s) == noErr else {
-            VTCompressionSessionInvalidate(s)
-            return nil
-        }
-        return s
+    /// A strip's encoder that works to a quality, where this Mac's check found that fast enough.
+    private func sharpSession(height: Int) -> VTCompressionSession? {
+        guard let quality, VideoChecks.encoder.sharp else { return nil }
+        return Self.makeSession(width: width, height: height, format: format, bitrate: 0, quality: quality)
     }
 
     /// Call with `queue.sync`.
@@ -204,6 +222,17 @@ final class StripEncoder {
 
     /// A newly captured frame.
     func submit(_ pixels: CVPixelBuffer, at time: CMTime) {
+        let got = CVPixelBufferGetPixelFormatType(pixels)
+        if got != format, !strips.isEmpty {
+            // Capture didn't give the colour format asked for: encode what it does give.
+            let known = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange]
+            guard known.contains(got) else {
+                print("capture: unexpected pixel format \(got)")
+                return reset()
+            }
+            print("capture gave \(got == known[0] ? "4:2:0" : "4:4:4") colour; encoding that")
+            guard configure(width: width, height: height, format: got, bitrate: bitrate, quality: quality, wifi: wifi) else { return }
+        }
         if pending != nil { statSkipped += 1 }
         latest = (pixels, time)
         pending = (pixels, time)
@@ -363,8 +392,8 @@ final class StripEncoder {
         let now = CACurrentMediaTime(), dt = now - statSince
         if dt >= 5, statFrames > 0 {
             let n = Double(statFrames)
-            print(String(format: "%dx%d: %.0f fps, %.1f of %d strips per frame, wait %.1f ms, compare+copy %.1f ms, encode %.1f ms, %.1f Mbps, %d skipped, %d sharpened, %d to fast",
-                         width, height, n / dt, Double(statStrips) / n, strips.count, statWait / n * 1000, statPrep / n * 1000,
+            print(String(format: "%dx%d %@: %.0f fps, %.1f of %d strips per frame, wait %.1f ms, compare+copy %.1f ms, encode %.1f ms, %.1f Mbps, %d skipped, %d sharpened, %d to fast",
+                         width, height, format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ? "4:4:4" : "4:2:0", n / dt, Double(statStrips) / n, strips.count, statWait / n * 1000, statPrep / n * 1000,
                          statEncode / n * 1000, Double(statBytes) * 8 / dt / 1e6, statSkipped, statSharpened, statToFast))
             statFrames = 0; statStrips = 0; statSkipped = 0; statBytes = 0; statSharpened = 0; statToFast = 0
             statPrep = 0; statEncode = 0; statWait = 0; statSince = now
@@ -395,18 +424,18 @@ final class StripEncoder {
         return d
     }
 
-    // The frame is locked by the caller. Both planes of this pixel format are `width` bytes
-    // per row: brightness at full height, colour at half height.
+    // The frame is locked by the caller. Brightness is one plane, `width` bytes a row; colour
+    // the other, `width` bytes a row at half height (4:2:0) or twice that at full height (4:4:4).
 
     private func same(_ frame: CVPixelBuffer, _ ref: CVPixelBuffer, _ s: Strip) -> Bool {
         CVPixelBufferLockBaseAddress(ref, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(ref, .readOnly) }
-        for plane in 0..<2 {
+        for (plane, (bytes, shift)) in planes.enumerated() {
             guard let a = CVPixelBufferGetBaseAddressOfPlane(frame, plane),
                   let b = CVPixelBufferGetBaseAddressOfPlane(ref, plane) else { return false }
             let aRow = CVPixelBufferGetBytesPerRowOfPlane(frame, plane), bRow = CVPixelBufferGetBytesPerRowOfPlane(ref, plane)
-            let y0 = s.y >> plane
-            for r in 0..<(s.h >> plane) where memcmp(a + (y0 + r) * aRow, b + r * bRow, width) != 0 { return false }
+            let y0 = s.y >> shift
+            for r in 0..<(s.h >> shift) where memcmp(a + (y0 + r) * aRow, b + r * bRow, bytes) != 0 { return false }
         }
         return true
     }
@@ -418,12 +447,12 @@ final class StripEncoder {
         CVBufferPropagateAttachments(frame, out)   // colour space tags
         CVPixelBufferLockBaseAddress(out, [])
         defer { CVPixelBufferUnlockBaseAddress(out, []) }
-        for plane in 0..<2 {
+        for (plane, (bytes, shift)) in planes.enumerated() {
             guard let a = CVPixelBufferGetBaseAddressOfPlane(frame, plane),
                   let b = CVPixelBufferGetBaseAddressOfPlane(out, plane) else { return nil }
             let aRow = CVPixelBufferGetBytesPerRowOfPlane(frame, plane), bRow = CVPixelBufferGetBytesPerRowOfPlane(out, plane)
-            let y0 = s.y >> plane
-            for r in 0..<(s.h >> plane) { memcpy(b + r * bRow, a + (y0 + r) * aRow, width) }
+            let y0 = s.y >> shift
+            for r in 0..<(s.h >> shift) { memcpy(b + r * bRow, a + (y0 + r) * aRow, bytes) }
         }
         return out
     }

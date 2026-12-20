@@ -85,6 +85,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The sharp encoders' quality, by budget: on a slower link a little lower, as a sharp page
     /// costs more bytes.
     private var quality: Double { Self.quality(for: bitrate) }
+    private var full444 = false   // 4:4:4 colour: this Mac's encoder and the viewer's decoder both can
     static func quality(for bitrate: Int) -> Double {
         switch bitrate {
         case ..<8_000_000: 0.6
@@ -156,6 +157,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
         try listen(triesLeft: 5)
         q.async { self.setUpMicrophone() }
 
+        DispatchQueue.global().async { print(VideoChecks.encoder.summary) }
         print("rdesk server listening on port \(port), network \(NetworkKey.fingerprint(key))")
         print("connect from a Mac with the same network key:")
         for ip in localIPs() { print("  rdesk client \(ip)" + (port == 5999 ? "" : " \(port)")) }
@@ -354,6 +356,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.slowReports = 0
                 print("link: \(wireless ? "Wi-Fi" : "cable"), up to \(self.bitrate / 1_000_000) Mbps")
                 self.maxWidth = size.maxWidth > 0 ? Double(size.maxWidth) : self.defaultMaxWidth
+                self.full444 = size.full444 == true && VideoChecks.encoder.full444
                 DispatchQueue.main.async {
                     // No display is this big; converting a wild number below would crash.
                     let sane = 1...16384
@@ -406,7 +409,8 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 cfg.width = w
                 cfg.height = h
                 cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                let format = full444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                cfg.pixelFormat = format
                 cfg.showsCursor = false
                 cfg.queueDepth = 4
                 // Sound: preferably through a tap, which also silences this Mac's speakers while
@@ -428,7 +432,7 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                     cfg.excludesCurrentProcessAudio = true
                 }
 
-                guard video.queue.sync(execute: { video.configure(width: w, height: h, bitrate: bitrate, quality: quality, wifi: wifi) }) else {
+                guard video.queue.sync(execute: { video.configure(width: w, height: h, format: format, bitrate: bitrate, quality: quality, wifi: wifi) }) else {
                     conn?.close()
                     return
                 }
@@ -443,9 +447,15 @@ final class Server: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 stream = s
                 s.startCapture { [self] error in
-                    guard let error else { return print("sharing \(w)x\(h)") }
+                    guard let error else { return print("sharing \(w)x\(h)\(format == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange ? " in 4:4:4 colour" : "")") }
                     print("capture failed: \(error.localizedDescription)")
-                    q.async { self.conn?.close() }
+                    q.async {
+                        guard self.full444, self.stream === s else { self.conn?.close(); return }
+                        // Perhaps not in 4:4:4: try again in 4:2:0.
+                        self.full444 = false
+                        self.stopCapture()
+                        self.startCapture()
+                    }
                 }
             }
         }

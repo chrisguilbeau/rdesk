@@ -92,6 +92,7 @@ struct ScreenSize: Codable, Equatable {
     var hiDPI = false           // 2 pixels per point
     var maxWidth = 0            // widest video wanted, in pixels; 0 = the server's default
     var sound = true            // send the server's sound to the client; false = it keeps playing there
+    var full444: Bool? = nil    // the client decodes 4:4:4 colour in hardware (0.6 on)
 }
 
 /// The network key: every Mac given the same words is in the same rdesk network and can

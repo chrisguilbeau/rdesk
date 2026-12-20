@@ -7,6 +7,7 @@ import VideoToolbox
 ///   --tone    send a 440 Hz tone as the microphone
 ///   --reports   print each link report
 ///   --noreport  send no link reports, as a viewer before 0.5 (the server keeps fixed settings)
+///   --420     ask for 4:2:0 colour even where this Mac decodes 4:4:4
 ///   --click   click the middle of the screen repeatedly and time how long the change it
 ///             causes takes to come back as a decoded frame (needs something there that
 ///             changes brightness when clicked)
@@ -41,7 +42,7 @@ final class Probe {
     func start() {
         conn.onReady = { [self] in
             let size = ScreenSize(width: 2560, height: 1440, hiDPI: true, maxWidth: fullResolution,
-                                  sound: !flags.contains("--nosound"))
+                                  sound: !flags.contains("--nosound"), full444: !flags.contains("--420") && VideoChecks.decodes444)
             conn.send(.size, try! JSONEncoder().encode(size))
             every(0.25) { [self] in
                 var d = Data()
